@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import struct
+from typing import Literal
 
 from .codec import (
     find_subchunk_spans,
@@ -58,6 +59,9 @@ class NewAudioTrackSpec:
     clip_edit_locked: bool = False
     clip_color_index: int = 0xFFFE
     lane_placements: tuple[tuple[tuple[int, int, int, int, bool, bool, bool], ...], ...] = ()
+    insert_before_name: str | None = None
+    insert_after_name: str | None = None
+    folder_position: Literal["start", "end"] = "start"
 
 
 @dataclass(frozen=True)
@@ -229,8 +233,10 @@ def mutate_210c_folders(
     c210c_raw: bytes,
     folder_insertions: Mapping[bytes, Sequence[bytes]],
     deleted_uuids: set[bytes],
+    *,
+    ordered_folder_children: Mapping[bytes, Sequence[bytes]] | None = None,
 ) -> bytes:
-    """Update ``0x210C`` folder hierarchy with inserted child UUIDs and pruned folders/children."""
+    """Update ``0x210C`` folder hierarchy with inserted/ordered child UUIDs and pruned folders/children."""
     if len(c210c_raw) < 13:
         raise PtxCorruptFileError("Truncated 0x210C folder hierarchy chunk")
     version = struct.unpack_from("<H", c210c_raw, 1)[0]
@@ -259,9 +265,14 @@ def mutate_210c_folders(
         seen_folders.add(f_uuid)
         if f_uuid in deleted_uuids:
             continue
-        added = list(folder_insertions.get(f_uuid, ()))
-        folders.append((f_uuid, added + existing_children))
-    for f_uuid, added_children in folder_insertions.items():
+        if ordered_folder_children is not None:
+            children = list(ordered_folder_children.get(f_uuid, existing_children))
+            if children:
+                folders.append((f_uuid, children))
+        else:
+            folders.append((f_uuid, list(folder_insertions.get(f_uuid, ())) + existing_children))
+    source_map = ordered_folder_children if ordered_folder_children is not None else folder_insertions
+    for f_uuid, added_children in source_map.items():
         if f_uuid not in seen_folders and f_uuid not in deleted_uuids and added_children:
             folders.append((f_uuid, list(added_children)))
     return serialize_folder_tree_210c(folders, version=version)
@@ -623,7 +634,7 @@ def _remap_single_group_202a(g_raw: bytes, old_to_new: Mapping[int, int], new_tr
         new_members = list(range(new_track_count))
     else:
         old_members = struct.unpack_from(f"<{mcnt}H", g_raw, cnt_off + 4) if mcnt else ()
-        new_members = [old_to_new[m] for m in old_members if m in old_to_new]
+        new_members = sorted(old_to_new[m] for m in old_members if m in old_to_new)
     packed_members = struct.pack(f"<{len(new_members)}H", *new_members) if new_members else b""
 
     tail = bytearray(g_raw[members_end:])

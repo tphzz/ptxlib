@@ -7,9 +7,10 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 import struct
-from typing import Any
+from typing import Any, Literal
 
 from ._document import (
+    UNSET as _UNSET,
     PtxBuffer,
     assemble_top_chunks,
     atomic_ptx_buffer,
@@ -25,6 +26,7 @@ from ._document import (
 from .codec import (
     find_subchunk_spans,
     find_zchunk_offset,
+    iter_top_chunks,
     normalize_ptx_uuid16,
     read_lp_str,
     splice_top_chunk,
@@ -51,7 +53,7 @@ from .writer_blueprints import (
     build_signal_path_2602,
     resolve_track_format_codes,
 )
-from .writer_index import build_index_0002_from_scratch
+from .writer_index import apply_rebuilt_index_0002, build_index_0002_from_scratch
 from .writer_media_mutations import (
     mutate_1015_and_1054_media,
     mutate_1058_midi_tracks,
@@ -76,7 +78,6 @@ from .writer_track_mutations import (
     mutate_2624_mixer,
 )
 
-_UNSET: Any = object()
 
 
 def _resolve_signal_path(ptx_buf: PtxBuffer, name_or_uuid: str) -> PtxSignalPath:
@@ -725,4 +726,264 @@ def patch_remove_tracks(
         ptx_raw,
         lambda buf: patch_remove_tracks_on_buffer(buf, track_refs, cascade_folder_children=cascade_folder_children),
         allow_track_count_change=True,
+    )
+
+
+def _assemble_with_optional_210c(
+    old_dec: bytes,
+    replacements: Mapping[int, bytes],
+    synthesized_210c: bytes | None,
+) -> bytearray:
+    """Replace mutated top-level chunks and optionally insert a new ``0x210C`` before ``0x2107``/``0x2624``."""
+    if synthesized_210c is None:
+        return assemble_top_chunks(old_dec, replacements)
+    top_chunks = iter_top_chunks(old_dec, strict=True)
+    last_idx_by_tag = {chunk.tag: idx for idx, chunk in enumerate(top_chunks)}
+    insert_before_idx = last_idx_by_tag.get(0x2107, last_idx_by_tag.get(0x2624, last_idx_by_tag.get(0x0002, len(top_chunks))))
+    out = bytearray(old_dec[:0x1F])
+    for idx, chunk in enumerate(top_chunks):
+        if idx == insert_before_idx:
+            out.extend(synthesized_210c)
+        out.extend(replacements[chunk.tag] if (chunk.tag in replacements and last_idx_by_tag[chunk.tag] == idx) else chunk.raw)
+    if insert_before_idx >= len(top_chunks):
+        out.extend(synthesized_210c)
+    return out
+
+
+def _apply_track_permutation_on_buffer(
+    ptx_buf: PtxBuffer,
+    new_order_indices: Sequence[int],
+    ordered_folder_children: Mapping[bytes, Sequence[bytes]],
+) -> list[str]:
+    """Rewrite track tables, folder hierarchy, mixer ordinals, groups, and markers for a track permutation."""
+    sess = ptx_buf.session
+    old_dec = bytes(ptx_buf.data)
+    template_idx = parse_index_0002(old_dec)
+    layout = [TrackSlotOp(old_index=i) for i in new_order_indices]
+    old_to_new = {old_i: new_i for new_i, old_i in enumerate(new_order_indices)}
+    replacements: dict[int, bytes] = {}
+    synthesized_210c: bytes | None = None
+    if (c := sess.chunk_map.get(0x2519)) is not None:
+        replacements[0x2519] = mutate_2519_tracks(c.raw, layout, expected_old_count=len(sess.tracks))
+    if (c := sess.chunk_map.get(0x2107)) is not None:
+        replacements[0x2107] = mutate_2107_tracks(c.raw, layout, expected_old_count=len(sess.tracks))
+    if (c := sess.chunk_map.get(0x210C)) is not None:
+        replacements[0x210C] = mutate_210c_folders(c.raw, {}, set(), ordered_folder_children=ordered_folder_children)
+    elif any(ordered_folder_children.values()):
+        non_empty = [(f_uid, list(kids)) for f_uid, kids in ordered_folder_children.items() if kids]
+        synthesized_210c = serialize_folder_tree_210c(non_empty, version=1)
+    if (c := sess.chunk_map.get(0x2587)) is not None:
+        replacements[0x2587] = mutate_2587_ui_state(c.raw, layout, expected_old_count=len(sess.tracks))
+    if (c := sess.chunk_map.get(0x2624)) is not None:
+        replacements[0x2624] = mutate_2624_mixer(c.raw, layout, expected_old_count=len(sess.tracks))
+    if (c := sess.chunk_map.get(0x202B)) is not None:
+        replacements[0x202B] = mutate_202b_groups_for_track_map(c.raw, old_to_new, len(layout))
+    if (c := sess.chunk_map.get(0x2030)) is not None:
+        replacements[0x2030] = mutate_2030_markers_for_track_map(c.raw, old_to_new)
+
+    out = _assemble_with_optional_210c(old_dec, replacements, synthesized_210c)
+    if template_idx is not None:
+        apply_rebuilt_index_0002(out, template_idx, old_dec)
+    ptx_buf.replace_data(out)
+    return [sess.tracks[i].name for i in new_order_indices]
+
+
+def _build_session_folder_tree(
+    tracks: Sequence[PtxTrack],
+) -> tuple[dict[bytes | None, list[int]], dict[int, bytes | None], dict[int, bytes], set[bytes]]:
+    folder_uuids: set[bytes] = set()
+    uuid_by_idx: dict[int, bytes] = {}
+    for trk in tracks:
+        uid = bytes.fromhex(trk.uuid_hex) if trk.uuid_hex else b""
+        uuid_by_idx[trk.index] = uid
+        if trk.is_folder and uid:
+            folder_uuids.add(uid)
+    siblings: dict[bytes | None, list[int]] = {}
+    parent_of: dict[int, bytes | None] = {}
+    for trk in tracks:
+        p_uid: bytes | None = None
+        if trk.parent_folder_uuid:
+            try:
+                cand = normalize_ptx_uuid16(trk.parent_folder_uuid)
+                if cand in folder_uuids:
+                    p_uid = cand
+            except ValueError:
+                p_uid = None
+        parent_of[trk.index] = p_uid
+        siblings.setdefault(p_uid, []).append(trk.index)
+    return siblings, parent_of, uuid_by_idx, folder_uuids
+
+
+def _collect_subtree_indices(
+    root_idx: int,
+    siblings: Mapping[bytes | None, Sequence[int]],
+    uuid_by_idx: Mapping[int, bytes],
+) -> set[int]:
+    out = {root_idx}
+    stack = [root_idx]
+    while stack:
+        cur = stack.pop()
+        uid = uuid_by_idx.get(cur, b"")
+        for child_idx in siblings.get(uid, ()):
+            if child_idx not in out:
+                out.add(child_idx)
+                stack.append(child_idx)
+    return out
+
+
+def _flatten_session_folder_tree(
+    siblings: Mapping[bytes | None, Sequence[int]],
+    uuid_by_idx: Mapping[int, bytes],
+    folder_uuids: set[bytes],
+    tracks: Sequence[PtxTrack],
+) -> tuple[list[int], dict[bytes, list[bytes]]]:
+    order: list[int] = []
+    folder_children: dict[bytes, list[bytes]] = {f: [] for f in folder_uuids}
+
+    def _emit(parent_uid: bytes | None, seen: set[bytes]) -> None:
+        kids = siblings.get(parent_uid, ())
+        if parent_uid is not None:
+            folder_children[parent_uid] = [uuid_by_idx[i] for i in kids if uuid_by_idx[i]]
+        for idx in kids:
+            order.append(idx)
+            uid = uuid_by_idx[idx]
+            if tracks[idx].is_folder and uid:
+                if uid in seen:
+                    raise PtxValidationError(f"Cycle detected in folder hierarchy at {tracks[idx].name!r}")
+                _emit(uid, seen | {uid})
+
+    _emit(None, set())
+    if len(order) != len(tracks):
+        raise PtxCorruptFileError(
+            f"Folder tree flattening placed {len(order)}/{len(tracks)} tracks; session 0x210C may contain a cycle"
+        )
+    return order, folder_children
+
+
+def patch_move_track_on_buffer(
+    ptx_buf: PtxBuffer,
+    track_ref: TrackRef,
+    *,
+    before: TrackRef | None = None,
+    after: TrackRef | None = None,
+    folder: TrackRef | None = _UNSET,
+    folder_position: Literal["start", "end"] = "end",
+) -> dict[str, Any]:
+    """Move an existing track (and its entire subtree if a folder) to a new position and/or parent folder.
+
+    ``folder_position`` defaults to ``'end'`` and applies when moving via ``folder=...`` (including top-level ``None``).
+    """
+    if before is not None and after is not None:
+        raise PtxValidationError("Specify either before or after, not both")
+    if folder_position not in ("start", "end"):
+        raise PtxValidationError(f"folder_position must be 'start' or 'end', got {folder_position!r}")
+    if before is None and after is None and folder is _UNSET:
+        raise PtxValidationError("Specify before, after, or folder when moving a track")
+
+    sess = ptx_buf.session
+    trk = resolve_track(ptx_buf, track_ref)
+    siblings, parent_of, uuid_by_idx, folder_uuids = _build_session_folder_tree(sess.tracks)
+    subtree = _collect_subtree_indices(trk.index, siblings, uuid_by_idx)
+
+    explicit_folder_uid: bytes | None = None
+    has_explicit_folder = folder is not _UNSET
+    if has_explicit_folder and folder is not None:
+        f_trk = resolve_track(ptx_buf, folder)
+        if not f_trk.is_folder:
+            raise PtxValidationError(f"Track {f_trk.name!r} is not a folder ({f_trk.track_type})")
+        if f_trk.index in subtree:
+            raise PtxValidationError(f"Cannot move {trk.name!r} into itself or its descendant {f_trk.name!r}")
+        explicit_folder_uid = uuid_by_idx[f_trk.index]
+        if not explicit_folder_uid:
+            raise PtxCorruptFileError(f"Folder track {f_trk.name!r} is missing a valid UUID")
+
+    anchor_ref = before if before is not None else after
+    if anchor_ref is not None:
+        anc = resolve_track(ptx_buf, anchor_ref)
+        if anc.index in subtree:
+            raise PtxValidationError(f"Cannot anchor {trk.name!r} relative to itself or its descendant {anc.name!r}")
+        dest_parent = parent_of[anc.index]
+        if has_explicit_folder and explicit_folder_uid != dest_parent:
+            raise PtxValidationError(f"Move target folder conflicts with anchor {anc.name!r}")
+        if dest_parent is not None and not uuid_by_idx[trk.index]:
+            raise PtxCorruptFileError(f"Track {trk.name!r} is missing a valid UUID for folder placement")
+        siblings[parent_of[trk.index]].remove(trk.index)
+        dest_list = siblings.setdefault(dest_parent, [])
+        pos = dest_list.index(anc.index)
+        dest_list.insert(pos if before is not None else pos + 1, trk.index)
+    else:
+        dest_parent = explicit_folder_uid
+        if dest_parent is not None and not uuid_by_idx[trk.index]:
+            raise PtxCorruptFileError(f"Track {trk.name!r} is missing a valid UUID for folder placement")
+        siblings[parent_of[trk.index]].remove(trk.index)
+        dest_list = siblings.setdefault(dest_parent, [])
+        dest_list.insert(0, trk.index) if folder_position == "start" else dest_list.append(trk.index)
+
+    new_order, folder_children = _flatten_session_folder_tree(siblings, uuid_by_idx, folder_uuids, sess.tracks)
+    _apply_track_permutation_on_buffer(ptx_buf, new_order, folder_children)
+    dest_folder_name = next((t.name for t in sess.tracks if uuid_by_idx[t.index] == dest_parent), None) if dest_parent else None
+    return {"track": trk.name, "new_index": new_order.index(trk.index), "folder": dest_folder_name}
+
+
+def patch_move_track(
+    ptx_raw: bytes,
+    track_ref: TrackRef,
+    *,
+    before: TrackRef | None = None,
+    after: TrackRef | None = None,
+    folder: TrackRef | None = _UNSET,
+    folder_position: Literal["start", "end"] = "end",
+) -> tuple[bytes, dict[str, Any]]:
+    """Move an existing track (or folder subtree) cleanly across all ``.ptx`` tables."""
+    return run_validated_bytes_patch(
+        ptx_raw,
+        lambda buf: patch_move_track_on_buffer(
+            buf, track_ref, before=before, after=after, folder=folder, folder_position=folder_position,
+        ),
+    )
+
+
+def patch_reorder_tracks_on_buffer(ptx_buf: PtxBuffer, ordered_track_refs: Sequence[TrackRef]) -> list[str]:
+    """Reorder all existing tracks in *ptx_buf*, enforcing Pro Tools folder-contiguity invariants."""
+    sess = ptx_buf.session
+    n = len(sess.tracks)
+    if len(ordered_track_refs) != n:
+        raise PtxValidationError(f"reorder_tracks requires all {n} session tracks, got {len(ordered_track_refs)}")
+    new_order: list[int] = []
+    seen: set[int] = set()
+    for ref in ordered_track_refs:
+        idx = resolve_track(ptx_buf, ref).index
+        if idx in seen:
+            raise PtxValidationError(f"Duplicate track {sess.tracks[idx].name!r} in reorder_tracks")
+        seen.add(idx)
+        new_order.append(idx)
+
+    siblings, parent_of, uuid_by_idx, folder_uuids = _build_session_folder_tree(sess.tracks)
+    pos_in_new = {old_i: new_i for new_i, old_i in enumerate(new_order)}
+    for trk in sess.tracks:
+        if not trk.is_folder:
+            continue
+        desc = _collect_subtree_indices(trk.index, siblings, uuid_by_idx) - {trk.index}
+        if not desc:
+            continue
+        f_pos = pos_in_new[trk.index]
+        d_positions = sorted(pos_in_new[d] for d in desc)
+        if d_positions[0] != f_pos + 1 or d_positions[-1] - f_pos != len(desc):
+            raise PtxValidationError(
+                f"Folder {trk.name!r} descendants must remain contiguous immediately after {trk.name!r}"
+            )
+
+    folder_children: dict[bytes, list[bytes]] = {f: [] for f in folder_uuids}
+    for old_i in new_order:
+        p_uid = parent_of[old_i]
+        if p_uid is not None and uuid_by_idx[old_i]:
+            folder_children.setdefault(p_uid, []).append(uuid_by_idx[old_i])
+    return _apply_track_permutation_on_buffer(ptx_buf, new_order, folder_children)
+
+
+def patch_reorder_tracks(ptx_raw: bytes, ordered_track_refs: Sequence[TrackRef]) -> tuple[bytes, list[str]]:
+    """Reorder all existing tracks in a ``.ptx`` session while preserving folder contiguity."""
+    return run_validated_bytes_patch(
+        ptx_raw,
+        lambda buf: patch_reorder_tracks_on_buffer(buf, ordered_track_refs),
     )

@@ -16,7 +16,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace as dc_replace
 import math
 from pathlib import Path
-from typing import Any, ClassVar, Self
+from typing import Any, ClassVar, Literal, Self
 import warnings
 
 from ._document import UNSET as _UNSET, PtxBuffer
@@ -381,6 +381,16 @@ class TrackEditor:
         fname = folder.name if isinstance(folder, TrackEditor) else folder
         self._ed._builder.set_track_folder(self.name, fname)
         self._ed._track_folders[self.name.lower()] = fname
+        return self
+
+    def move_before(self, anchor: TrackEditor | TrackRef) -> TrackEditor:
+        """Move this track (and its subtree if a folder) immediately before *anchor*."""
+        self._ed.move_track(self.name, before=anchor)
+        return self
+
+    def move_after(self, anchor: TrackEditor | TrackRef) -> TrackEditor:
+        """Move this track (and its subtree if a folder) immediately after *anchor* (or *anchor*'s subtree)."""
+        self._ed.move_track(self.name, after=anchor)
         return self
 
     def set_send(
@@ -1109,6 +1119,107 @@ class PtxSessionEditor:
     def rename_clips(self, renames: Mapping[str, str]) -> Self:
         """Batch-rename clips in ``0x262A``."""
         self._builder.rename_clips(renames)
+        return self
+
+    def _resolve_editor_track_name(self, ref: TrackEditor | TrackRef) -> str | None:
+        if isinstance(ref, int) and not isinstance(ref, bool):
+            return self._track_names[ref] if 0 <= ref < len(self._track_names) else None
+        low = (ref.name if isinstance(ref, TrackEditor) else str(ref)).lower()
+        return next((nm for nm in self._track_names if nm.lower() == low), None)
+
+    def _sync_editor_move(
+        self,
+        trk_nm: str,
+        before_nm: str | None,
+        after_nm: str | None,
+        folder_nm: str | None,
+        has_folder: bool,
+        folder_position: Literal["start", "end"],
+    ) -> None:
+        siblings: dict[str | None, list[str]] = {}
+        parent_of: dict[str, str | None] = {}
+        for nm in self._track_names:
+            raw_p = self._track_folders.get(nm.lower())
+            p_key = raw_p.lower() if raw_p else None
+            parent_of[nm.lower()] = p_key
+            siblings.setdefault(p_key, []).append(nm)
+        t_low = trk_nm.lower()
+        subtree = {t_low}
+        stack = [t_low]
+        while stack:
+            cur = stack.pop()
+            for child in siblings.get(cur, ()):
+                c_low = child.lower()
+                if c_low not in subtree:
+                    subtree.add(c_low)
+                    stack.append(c_low)
+        anc_nm = before_nm if before_nm is not None else after_nm
+        if anc_nm is not None:
+            anc_low = anc_nm.lower()
+            if anc_low in subtree:
+                return
+            dest_p = parent_of.get(anc_low)
+            if has_folder and (folder_nm.lower() if folder_nm else None) != dest_p:
+                return
+            siblings[parent_of[t_low]] = [n for n in siblings[parent_of[t_low]] if n.lower() != t_low]
+            dlist = siblings.setdefault(dest_p, [])
+            pos = next(i for i, n in enumerate(dlist) if n.lower() == anc_low)
+            dlist.insert(pos if before_nm is not None else pos + 1, trk_nm)
+            dest_canon = next((n for n in self._track_names if n.lower() == dest_p), None) if dest_p else None
+            self._track_folders[t_low] = dest_canon
+        elif has_folder:
+            dest_p = folder_nm.lower() if folder_nm else None
+            if dest_p in subtree:
+                return
+            siblings[parent_of[t_low]] = [n for n in siblings[parent_of[t_low]] if n.lower() != t_low]
+            dlist = siblings.setdefault(dest_p, [])
+            dlist.insert(0, trk_nm) if folder_position == "start" else dlist.append(trk_nm)
+            self._track_folders[t_low] = folder_nm
+        rebuilt: list[str] = []
+
+        def _emit(p_key: str | None) -> None:
+            for nm in siblings.get(p_key, ()):
+                rebuilt.append(nm)
+                _emit(nm.lower())
+
+        _emit(None)
+        if len(rebuilt) == len(self._track_names):
+            self._track_names = rebuilt
+
+    def move_track(
+        self,
+        track: TrackEditor | TrackRef,
+        *,
+        before: TrackEditor | TrackRef | None = None,
+        after: TrackEditor | TrackRef | None = None,
+        folder: TrackEditor | TrackRef | None = _UNSET,
+        folder_position: Literal["start", "end"] = "end",
+    ) -> Self:
+        """Move an existing track (and its subtree if a folder) before/after an anchor or into *folder*."""
+        t_ref: TrackRef = track.name if isinstance(track, TrackEditor) else track
+        b_ref: TrackRef | None = before.name if isinstance(before, TrackEditor) else before
+        a_ref: TrackRef | None = after.name if isinstance(after, TrackEditor) else after
+        f_ref: TrackRef | None = folder.name if isinstance(folder, TrackEditor) else folder
+        self._builder.move_track(t_ref, before=b_ref, after=a_ref, folder=f_ref, folder_position=folder_position)
+        trk_nm = self._resolve_editor_track_name(track)
+        if trk_nm is not None and not (before is not None and after is not None) and folder_position in ("start", "end"):
+            before_nm = self._resolve_editor_track_name(before) if before is not None else None
+            after_nm = self._resolve_editor_track_name(after) if after is not None else None
+            has_f = folder is not _UNSET
+            folder_nm = self._resolve_editor_track_name(folder) if (has_f and folder is not None) else None
+            if (before is None or before_nm is not None) and (after is None or after_nm is not None) and (not has_f or folder is None or folder_nm is not None):
+                self._sync_editor_move(trk_nm, before_nm, after_nm, folder_nm, has_f, folder_position)
+        return self
+
+    def reorder_tracks(self, ordered_tracks: Sequence[TrackEditor | TrackRef]) -> Self:
+        """Reorder all existing tracks while preserving Pro Tools folder contiguity."""
+        refs: list[TrackRef] = [t.name if isinstance(t, TrackEditor) else t for t in ordered_tracks]
+        self._builder.reorder_tracks(refs)
+        resolved = [self._resolve_editor_track_name(t) for t in ordered_tracks]
+        if len(resolved) == len(self._track_names) and all(nm is not None for nm in resolved):
+            canon = [nm for nm in resolved if nm is not None]
+            if len({nm.lower() for nm in canon}) == len(self._track_names):
+                self._track_names = canon
         return self
 
     def remove_tracks(self, tracks: Sequence[TrackEditor | TrackRef], *, cascade_folder_children: bool = False) -> Self:

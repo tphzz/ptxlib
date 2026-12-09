@@ -8,7 +8,7 @@ Pure-Python, zero-dependency library and CLI for reading, analyzing, patching, s
 - **Session inspection (`PtxSession`):** Tracks, folders, I/O & bus routing, sends, inserts, sidechains, VCAs, Mix/Edit groups, markers, tempo/meter maps, clips, fades, MIDI, and automation lanes.
 - **Routing graph exports:** Deterministic, topology-driven interactive offline **HTML** (`export_routing_html` + JSON schema via `build_routing_html_payload`), **Mermaid**, **GraphML**, and **JSON**.
 - **AAX `0x1038` state readers & decoders:** Generic subchunk & container readers (`elck`, JUCE `VC2!` XML, `ZIP `+JSON, `FFBS` float arrays), extensible plugin decoder registry (`decode_plugin_insert`, `register_plugin_decoder`), and deterministic `insert_state_hash()`.
-- **Validated offline patching & synthesis:** Fluent `PtxSessionEditor`, `PtxPatchBuilder`, `PtxSessionBuilder`, byte-exact insert cloning, Slot A trim gain patching, and `0x0002` offset-directory verification.
+- **Validated offline patching & synthesis:** Fluent `PtxSessionEditor`, `PtxPatchBuilder`, `PtxSessionBuilder`, deterministic track positioning (`insert_before`, `insert_after`, `folder_position`), folder-aware track moving/reordering (`move_track`, `reorder_tracks`), byte-exact insert cloning, Slot A trim gain patching, and `0x0002` offset-directory verification.
 - **Built-in CLI (`ptxlib`):** `info`, `graph`, `plugins`, `diff`, and immutable-source `patch`.
 
 ## Installation
@@ -21,10 +21,10 @@ Install `ptxlib` once into an isolated environment so the `ptxlib` command is av
 
 ```bash
 # Using uv (recommended)
-uv tool install "ptxlib @ https://github.com/tphzz/ptxlib/archive/refs/tags/v0.1.0.zip"
+uv tool install "ptxlib @ https://github.com/tphzz/ptxlib/archive/refs/tags/v0.2.0.zip"
 
 # Using pipx
-pipx install "https://github.com/tphzz/ptxlib/archive/refs/tags/v0.1.0.zip"
+pipx install "https://github.com/tphzz/ptxlib/archive/refs/tags/v0.2.0.zip"
 ```
 
 *(If `uv` notes that its tool bin directory is not on your `PATH`, run `uv tool update-shell` once and reopen your terminal.)*
@@ -32,21 +32,21 @@ pipx install "https://github.com/tphzz/ptxlib/archive/refs/tags/v0.1.0.zip"
 Or run without installing via `uvx`:
 
 ```bash
-uvx --from "https://github.com/tphzz/ptxlib/archive/refs/tags/v0.1.0.zip" ptxlib --help
+uvx --from "https://github.com/tphzz/ptxlib/archive/refs/tags/v0.2.0.zip" ptxlib --help
 ```
 
 ### Python Library
 
 ```bash
 # Into your active virtual environment (or add --user for a user install)
-pip install "ptxlib @ https://github.com/tphzz/ptxlib/archive/refs/tags/v0.1.0.zip"
+pip install "ptxlib @ https://github.com/tphzz/ptxlib/archive/refs/tags/v0.2.0.zip"
 ```
 
 Or pin it in `pyproject.toml`:
 
 ```toml
 dependencies = [
-    "ptxlib @ https://github.com/tphzz/ptxlib/archive/refs/tags/v0.1.0.zip",
+    "ptxlib @ https://github.com/tphzz/ptxlib/archive/refs/tags/v0.2.0.zip",
 ]
 ```
 

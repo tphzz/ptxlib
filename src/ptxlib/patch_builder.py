@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 import copy
 from pathlib import Path
-from typing import Any, ClassVar, Self, TypeVar
+from typing import Any, ClassVar, Literal, Self, TypeVar
 
 from ._document import UNSET as _UNSET, PtxBuffer, resolve_track, validate_decrypted_ptx_pair
 from .aax_catalog import AaxPluginCatalog
@@ -71,8 +71,10 @@ from .patch_midi import (
 )
 from .patch_routing import (
     patch_add_buses_on_buffer,
+    patch_move_track_on_buffer,
     patch_remove_tracks_on_buffer,
     patch_rename_bus_on_buffer,
+    patch_reorder_tracks_on_buffer,
     patch_set_track_folder_on_buffer,
     patch_track_io_on_buffer,
     patch_track_sends_on_buffer,
@@ -785,6 +787,34 @@ class PtxPatchBuilder:
     def set_track_folder(self, track_ref: TrackRef, folder_name: str | None) -> Self:
         def _step(ptx_buf: PtxBuffer, summary: PatchSummary) -> None:
             summary["folders"].append(patch_set_track_folder_on_buffer(ptx_buf, track_ref, folder_name))
+
+        self._steps.append(_step)
+        return self
+
+    def move_track(
+        self,
+        track_ref: TrackRef,
+        *,
+        before: TrackRef | None = None,
+        after: TrackRef | None = None,
+        folder: TrackRef | None = _UNSET,
+        folder_position: Literal["start", "end"] = "end",
+    ) -> Self:
+        def _step(ptx_buf: PtxBuffer, summary: PatchSummary) -> None:
+            summary["folders"].append(
+                patch_move_track_on_buffer(
+                    ptx_buf, track_ref, before=before, after=after, folder=folder, folder_position=folder_position,
+                )
+            )
+
+        self._steps.append(_step)
+        return self
+
+    def reorder_tracks(self, ordered_track_refs: Sequence[TrackRef]) -> Self:
+        refs = list(ordered_track_refs)
+
+        def _step(ptx_buf: PtxBuffer, summary: PatchSummary) -> None:
+            summary["folders"].append({"reordered": patch_reorder_tracks_on_buffer(ptx_buf, refs)})
 
         self._steps.append(_step)
         return self

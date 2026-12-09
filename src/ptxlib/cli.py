@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter, defaultdict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 import hashlib
 import json
 import math
@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 from typing import Any
 
+from ._document import UNSET as _UNSET
 from .codec import atomic_write_bytes, read_file_bounded
 from .diagnostics import diff_ptx_chunks, verify_directory_0002
 from .editor import TrackEditor
@@ -23,17 +24,18 @@ from .graph_export import (
     export_routing_mermaid,
 )
 from .graph_html import RoutingHtmlView, export_routing_html
-from .models import PtxTrack
+from .models import PtxNotFoundError, PtxTrack, PtxValidationError
 from .patch_tracks import patch_deselect_all_tracks
 from .patcher import patch_slot_a_trim_gains
 from .plugin_decoders import decode_plugin_insert, insert_state_hash
 from .session import PtxSession, PtxSessionEditor
+from .units import parse_color_index
 from .writer import OfflineNonAudioTrackRequest, OfflinePtxWriteRequest, build_offline_ptx_bytes
 
 _KNOWN_RECIPE_KEYS: frozenset[str] = frozenset({
     "suffix", "description", "deselect_all_tracks", "window_view",
     "add_buses", "rename_buses", "add_tracks", "tracks", "sends",
-    "inserts", "groups", "remove_tracks", "cascade_folder_children",
+    "inserts", "groups", "reorder_tracks", "remove_tracks", "cascade_folder_children",
 })
 
 
@@ -228,6 +230,51 @@ def _cmd_diff(args: argparse.Namespace) -> int:
     return 0
 
 
+def _resolve_recipe_color_index(op: Mapping[str, Any], colors_by_track_lc: Mapping[str, int]) -> int | None:
+    keys_set = [k for k in ("color", "color_index", "color_from_track") if k in op and op[k] is not None]
+    if len(keys_set) > 1:
+        raise PtxValidationError(
+            f"Track {op.get('track')!r}: specify at most one of color, color_index, or color_from_track"
+        )
+    if not keys_set:
+        return None
+    key = keys_set[0]
+    if key == "color_from_track":
+        ref = str(op["color_from_track"]).strip()
+        ref_lc = ref.lower()
+        if ref_lc not in colors_by_track_lc:
+            raise PtxNotFoundError(f"color_from_track reference {ref!r} not found")
+        return colors_by_track_lc[ref_lc]
+    return parse_color_index(op[key])
+
+
+def _build_add_track_requests(
+    base_sess: PtxSession, add_ops: Sequence[Mapping[str, Any]],
+) -> tuple[OfflineNonAudioTrackRequest, ...]:
+    colors_lc = {t.name.lower(): t.color_index for t in base_sess.tracks}
+    out: list[OfflineNonAudioTrackRequest] = []
+    for op in add_ops:
+        c_idx = _resolve_recipe_color_index(op, colors_lc)
+        resolved_color = 0xFFFE if c_idx is None else c_idx
+        colors_lc[str(op["track"]).lower()] = resolved_color
+        out.append(
+            OfflineNonAudioTrackRequest(
+                track_name=op["track"],
+                track_type=op["track_type"],
+                channels=op.get("channels"),
+                track_format=op.get("format"),
+                parent_folder_name=op.get("parent_folder"),
+                output_bus_name=op.get("output"),
+                color_index=resolved_color,
+                is_folder_open=bool(op.get("is_folder_open", True)),
+                insert_before=op.get("insert_before"),
+                insert_after=op.get("insert_after"),
+                folder_position="start" if op.get("folder_position") is None else op["folder_position"],
+            )
+        )
+    return tuple(out)
+
+
 def _apply_recipe(source_path: Path, recipe: dict[str, Any]) -> tuple[bytes, list[str]]:
     raw = read_file_bounded(source_path, label=".ptx file")
     base_sess = PtxSession.from_bytes(raw)
@@ -247,15 +294,7 @@ def _apply_recipe(source_path: Path, recipe: dict[str, Any]) -> tuple[bytes, lis
 
     add_ops = recipe.get("add_tracks", ())
     if add_ops:
-        extra = tuple(
-            OfflineNonAudioTrackRequest(
-                track_name=op["track"], track_type=op["track_type"],
-                channels=op.get("channels"), track_format=op.get("format"),
-                parent_folder_name=op.get("parent_folder"), output_bus_name=op.get("output"),
-                color_index=int(op.get("color_index", 0xFFFE)), is_folder_open=bool(op.get("is_folder_open", True)),
-            )
-            for op in add_ops
-        )
+        extra = _build_add_track_requests(base_sess, add_ops)
         req = OfflinePtxWriteRequest(
             sample_rate=base_sess.info.sample_rate or 48000, bit_depth=base_sess.info.bit_depth or 24,
             extra_tracks=extra, deselect_all_tracks=bool(recipe.get("deselect_all_tracks", True)),
@@ -274,6 +313,56 @@ def _apply_recipe(source_path: Path, recipe: dict[str, Any]) -> tuple[bytes, lis
     return out_bytes, orig_warnings
 
 
+def _apply_track_recipe_op(
+    ed: PtxSessionEditor,
+    op: Mapping[str, Any],
+    colors_lc: dict[str, int],
+    slot_a_trims: dict[str, float],
+) -> None:
+    tr = ed.track(op["track"])
+    old_lc = tr.name.lower()
+    resolved_name = str(op["rename"]) if "rename" in op else tr.name
+    if "rename" in op:
+        old_name = tr.name
+        tr.rename(op["rename"])
+        if old_lc in colors_lc:
+            colors_lc[resolved_name.lower()] = colors_lc.pop(old_lc)
+        if old_name in slot_a_trims:
+            slot_a_trims[resolved_name] = slot_a_trims.pop(old_name)
+    if "volume_db" in op:
+        tr.set_volume(float(op["volume_db"]))
+    if "solo_safe" in op:
+        tr.set_solo_safe(bool(op["solo_safe"]))
+    if "height" in op:
+        tr.set_height(op["height"])
+    c_idx = _resolve_recipe_color_index(op, colors_lc)
+    if c_idx is not None:
+        tr.set_color(c_idx)
+        colors_lc[resolved_name.lower()] = c_idx
+    if "hidden" in op:
+        tr.set_hidden(bool(op["hidden"]))
+    if "inactive" in op:
+        tr.set_inactive(bool(op["inactive"]))
+    if "input" in op:
+        tr.clear_input() if op["input"] is None else tr.set_input(op["input"])
+    if "output" in op:
+        tr.set_output(op["output"])
+    move_before = op.get("move_before")
+    move_after = op.get("move_after")
+    if move_before is not None and move_after is not None:
+        raise PtxValidationError(f"Track {resolved_name!r}: specify either move_before or move_after, not both")
+    if move_before is not None or move_after is not None or "folder" in op:
+        ed.move_track(
+            tr.name,
+            before=move_before,
+            after=move_after,
+            folder=op["folder"] if "folder" in op else _UNSET,
+            folder_position="end" if op.get("folder_position") is None else op["folder_position"],
+        )
+    if "slot_a_trim_db" in op:
+        slot_a_trims[resolved_name] = float(op["slot_a_trim_db"])
+
+
 def _apply_editor_recipe_ops(
     ed: PtxSessionEditor,
     recipe: dict[str, Any],
@@ -286,31 +375,9 @@ def _apply_editor_recipe_ops(
         ed.rename_bus(b["old_name"], b["new_name"])
     if win := recipe.get("window_view"):
         ed.set_window_view(active_window=win.get("active_window"), edit_scroll_y=win.get("edit_scroll_y"))
+    colors_lc = {t.name.lower(): t.color_index for t in ed.session.tracks}
     for op in recipe.get("tracks", ()):
-        tr = ed.track(op["track"])
-        resolved_name = str(op["rename"]) if "rename" in op else tr.name
-        if "rename" in op:
-            tr.rename(op["rename"])
-        if "volume_db" in op:
-            tr.set_volume(float(op["volume_db"]))
-        if "solo_safe" in op:
-            tr.set_solo_safe(bool(op["solo_safe"]))
-        if "height" in op:
-            tr.set_height(op["height"])
-        if "color" in op:
-            tr.set_color(op["color"])
-        if "hidden" in op:
-            tr.set_hidden(bool(op["hidden"]))
-        if "inactive" in op:
-            tr.set_inactive(bool(op["inactive"]))
-        if "input" in op:
-            tr.clear_input() if op["input"] is None else tr.set_input(op["input"])
-        if "output" in op:
-            tr.set_output(op["output"])
-        if "folder" in op:
-            tr.set_folder(op["folder"])
-        if "slot_a_trim_db" in op:
-            slot_a_trims[resolved_name] = float(op["slot_a_trim_db"])
+        _apply_track_recipe_op(ed, op, colors_lc, slot_a_trims)
     for op in recipe.get("sends", ()):
         tr = ed.track(op["track"])
         if op.get("clear"):
@@ -321,6 +388,8 @@ def _apply_editor_recipe_ops(
         _apply_insert_recipe_op(ed.track(op["track"]), op, get_donor)
     for grp in recipe.get("groups", ()):
         _apply_group_recipe_op(ed, grp)
+    if recipe.get("reorder_tracks"):
+        ed.reorder_tracks(recipe["reorder_tracks"])
     if recipe.get("remove_tracks"):
         ed.remove_tracks(recipe["remove_tracks"], cascade_folder_children=bool(recipe.get("cascade_folder_children", False)))
 

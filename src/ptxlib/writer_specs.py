@@ -75,6 +75,9 @@ class OfflineAudioTrackRequest:
     clip: OfflineClipSpec | None = None
     clips: tuple[OfflineClipSpec, ...] = ()
     parent_clip_base_name: str = ""
+    insert_before: str | None = None
+    insert_after: str | None = None
+    folder_position: Literal["start", "end"] = "start"
 
     def resolved_clips(self) -> tuple[OfflineClipSpec, ...]:
         """Return all normalized ``OfflineClipSpec`` entries for this track (0, 1, or N)."""
@@ -127,6 +130,9 @@ class OfflineNonAudioTrackRequest:
     track_format: str | None = None
     parent_folder_name: str | None = None
     track_uuid_hex: str | None = None
+    insert_before: str | None = None
+    insert_after: str | None = None
+    folder_position: Literal["start", "end"] = "start"
 
 
 @dataclass(frozen=True)
@@ -444,12 +450,96 @@ def _validate_non_audio_track_request(
         resolve_output_bus(session, req.output_bus_name)
 
 
+def _resolve_req_explicit_parent_lc(
+    req: OfflineAudioTrackRequest | OfflineNonAudioTrackRequest,
+    folder_name_by_uuid: Mapping[bytes, str],
+) -> str | None:
+    if req.parent_folder_name:
+        return req.parent_folder_name.strip().lower()
+    if req.parent_folder_uuid_hex:
+        uid = normalize_ptx_uuid16(req.parent_folder_uuid_hex)
+        return folder_name_by_uuid.get(uid)
+    return None
+
+
+def _validate_placement_specs(
+    session: PtxSession,
+    request: OfflinePtxWriteRequest,
+    delete_lc: set[str],
+    folder_name_by_uuid: Mapping[bytes, str],
+) -> None:
+    """Validate ``insert_before``, ``insert_after``, ``folder_position``, anchor cycles, and parent agreement."""
+    existing_parent: dict[str, str | None] = {
+        t.name.lower(): (t.parent_folder_name.lower() if t.parent_folder_name else None)
+        for t in session.tracks
+        if t.name.lower() not in delete_lc
+    }
+    all_reqs: tuple[OfflineAudioTrackRequest | OfflineNonAudioTrackRequest, ...] = (
+        *request.tracks,
+        *request.extra_tracks,
+    )
+    req_by_name = {r.track_name.lower(): r for r in all_reqs}
+    all_alive = set(existing_parent) | set(req_by_name)
+    anchor_of: dict[str, str] = {}
+    for req in all_reqs:
+        nm_lc = req.track_name.lower()
+        if req.folder_position not in ("start", "end"):
+            raise PtxValidationError(
+                f"Track {req.track_name!r}: folder_position must be 'start' or 'end', got {req.folder_position!r}"
+            )
+        if req.insert_before is not None and req.insert_after is not None:
+            raise PtxValidationError(
+                f"Track {req.track_name!r}: specify either insert_before or insert_after, not both"
+            )
+        anchor = req.insert_before if req.insert_before is not None else req.insert_after
+        if anchor is None:
+            continue
+        if not isinstance(anchor, str):
+            raise PtxValidationError(
+                f"Track {req.track_name!r}: placement anchor must be a track name string, got {type(anchor).__name__}"
+            )
+        if not anchor.strip():
+            raise PtxValidationError(f"Track {req.track_name!r}: placement anchor name must not be empty")
+        anc_lc = anchor.lower()
+        if anc_lc == nm_lc:
+            raise PtxValidationError(f"Track {req.track_name!r}: cannot anchor track relative to itself")
+        if anc_lc not in all_alive:
+            raise PtxValidationError(f"Track {req.track_name!r}: placement anchor {anchor!r} not found")
+        anchor_of[nm_lc] = anc_lc
+
+    resolved_parent: dict[str, str | None] = dict(existing_parent)
+
+    def _eff_parent(nm_lc: str, visiting: set[str]) -> str | None:
+        if nm_lc in resolved_parent:
+            return resolved_parent[nm_lc]
+        if nm_lc in visiting:
+            raise PtxValidationError(f"Cycle detected in track placement anchors involving {nm_lc!r}")
+        req = req_by_name[nm_lc]
+        explicit = _resolve_req_explicit_parent_lc(req, folder_name_by_uuid)
+        anc_lc = anchor_of.get(nm_lc)
+        if anc_lc is None:
+            resolved_parent[nm_lc] = explicit
+            return explicit
+        anc_parent = _eff_parent(anc_lc, visiting | {nm_lc})
+        if explicit is not None and explicit != anc_parent:
+            raise PtxValidationError(
+                f"Track {req.track_name!r}: parent_folder {explicit!r} conflicts with anchor "
+                f"{(req.insert_before or req.insert_after)!r} (parent={anc_parent!r})"
+            )
+        resolved_parent[nm_lc] = anc_parent
+        return anc_parent
+
+    for req in all_reqs:
+        _eff_parent(req.track_name.lower(), set())
+
+
 def validate_write_request(session: PtxSession, request: OfflinePtxWriteRequest) -> None:
     """Validate all tracks, folder targets, deletions, and group requests upfront."""
     delete_lc = {n.lower() for n in request.delete_track_names}
     deleted_uuids = {bytes.fromhex(t.uuid_hex) for t in session.tracks if t.uuid_hex and t.name.lower() in delete_lc}
     folder_uuids_alive: set[bytes] = set()
     folder_names_alive_lc: set[str] = set()
+    folder_name_by_uuid: dict[bytes, str] = {}
     used_names_lc: set[str] = set()
     for trk in session.tracks:
         if trk.name.lower() not in delete_lc:
@@ -457,7 +547,9 @@ def validate_write_request(session: PtxSession, request: OfflinePtxWriteRequest)
             if trk.track_type in _FOLDER_TRACK_TYPES:
                 folder_names_alive_lc.add(trk.name.lower())
                 if trk.uuid_hex:
-                    folder_uuids_alive.add(bytes.fromhex(trk.uuid_hex))
+                    uid = bytes.fromhex(trk.uuid_hex)
+                    folder_uuids_alive.add(uid)
+                    folder_name_by_uuid[uid] = trk.name.lower()
             parent_deleted = bool(trk.parent_folder_name and trk.parent_folder_name.lower() in delete_lc)
             if not parent_deleted and trk.parent_folder_uuid:
                 try:
@@ -472,11 +564,14 @@ def validate_write_request(session: PtxSession, request: OfflinePtxWriteRequest)
         if extra.track_type in _FOLDER_TRACK_TYPES and extra.track_name.strip():
             folder_names_alive_lc.add(extra.track_name.strip().lower())
             if extra.track_uuid_hex is not None:
-                folder_uuids_alive.add(normalize_ptx_uuid16(extra.track_uuid_hex))
+                uid = normalize_ptx_uuid16(extra.track_uuid_hex)
+                folder_uuids_alive.add(uid)
+                folder_name_by_uuid[uid] = extra.track_name.strip().lower()
     for req in request.tracks:
         _validate_audio_track_request(session, request, req, folder_uuids_alive, folder_names_alive_lc, used_names_lc)
     for extra in request.extra_tracks:
         _validate_non_audio_track_request(session, extra, folder_uuids_alive, folder_names_alive_lc, used_names_lc)
+    _validate_placement_specs(session, request, delete_lc, folder_name_by_uuid)
     for grp in request.group_requests:
         if grp.action not in _VALID_GROUP_ACTIONS:
             raise PtxValidationError(f"Unsupported offline group action {grp.action!r} for group {grp.name!r}")

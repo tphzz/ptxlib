@@ -86,6 +86,7 @@ class _StructuralMutationPlan:
     layout: tuple[TrackSlotOp, ...]
     old_to_new: Mapping[int, int]
     folder_insertions: Mapping[bytes, Sequence[bytes]]
+    ordered_folder_children: Mapping[bytes, Sequence[bytes]]
     deleted_uuids: frozenset[bytes]
     survival: MediaSurvivalPlan
     midi_survival: MidiSurvivalPlan
@@ -263,6 +264,8 @@ def _prepare_clips_and_specs(
             start_sample=tl_start, track_format=req.track_format,
             clip_muted=c_muted, clip_time_locked=c_tlock, clip_edit_locked=c_elock,
             clip_color_index=c_color, lane_placements=lane_placements,
+            insert_before_name=req.insert_before, insert_after_name=req.insert_after,
+            folder_position=req.folder_position,
         ))
     return tuple(specs), tuple(clips)
 
@@ -295,64 +298,197 @@ def _prepare_non_audio_specs(
             playlist_index=0, start_sample=0, track_type=extra.track_type,
             is_folder_open=extra.is_folder_open, track_format=extra.track_format,
             midi_index=midi_idx, midi_uuid16=midi_uid,
+            insert_before_name=extra.insert_before, insert_after_name=extra.insert_after,
+            folder_position=extra.folder_position,
         ))
     return tuple(specs)
+
+
+@dataclass(frozen=True)
+class _LayoutNode:
+    key: str
+    slot: TrackSlotOp
+    uuid16: bytes
+    is_folder: bool
+
+
+def _insert_anchored_siblings(sib_list: list[_LayoutNode], anchored: list[tuple[NewAudioTrackSpec, _LayoutNode]]) -> None:
+    """Insert anchored sibling nodes into *sib_list*, preserving declaration order and chained ``insert_after`` groups."""
+    after_cursor: dict[str, str] = {}
+    remaining = list(anchored)
+    while remaining:
+        progressed = False
+        next_rem: list[tuple[NewAudioTrackSpec, _LayoutNode]] = []
+        for spec, node in remaining:
+            is_before = spec.insert_before_name is not None
+            anc_raw = spec.insert_before_name if is_before else spec.insert_after_name
+            if anc_raw is None:
+                continue
+            anc_key = anc_raw.lower()
+            target_key = anc_key
+            if not is_before:
+                seen_cur: set[str] = set()
+                while target_key in after_cursor and target_key not in seen_cur:
+                    seen_cur.add(target_key)
+                    target_key = after_cursor[target_key]
+            pos = next((i for i, n in enumerate(sib_list) if n.key == target_key), -1)
+            if pos < 0:
+                next_rem.append((spec, node))
+                continue
+            sib_list.insert(pos if is_before else pos + 1, node)
+            if not is_before:
+                after_cursor[anc_key] = node.key
+            progressed = True
+        if not progressed:
+            names = [s.track_name for s, _ in next_rem]
+            raise PtxValidationError(f"Could not place anchored tracks {names}; check anchor/folder references")
+        remaining = next_rem
+
+
+def _resolve_new_spec_parents(
+    new_specs: Sequence[NewAudioTrackSpec],
+    existing_parent: Mapping[str, bytes | None],
+) -> dict[str, bytes | None]:
+    spec_by_key = {s.track_name.lower(): s for s in new_specs}
+    resolved: dict[str, bytes | None] = dict(existing_parent)
+
+    def _get(key: str, visiting: set[str]) -> bytes | None:
+        if key in resolved:
+            return resolved[key]
+        if key in visiting:
+            raise PtxValidationError(f"Cycle detected in track placement anchors involving {key!r}")
+        spec = spec_by_key[key]
+        anc_raw = spec.insert_before_name if spec.insert_before_name is not None else spec.insert_after_name
+        if anc_raw is None:
+            resolved[key] = spec.parent_folder_uuid16
+            return spec.parent_folder_uuid16
+        anc_parent = _get(anc_raw.lower(), visiting | {key})
+        if spec.parent_folder_uuid16 is not None and spec.parent_folder_uuid16 != anc_parent:
+            raise PtxValidationError(f"Track {spec.track_name!r}: parent_folder conflicts with anchor {anc_raw!r}")
+        resolved[key] = anc_parent
+        return anc_parent
+
+    for spec in new_specs:
+        _get(spec.track_name.lower(), set())
+    return resolved
+
+
+def _build_surviving_track_tree(
+    session: PtxSession,
+    delete_lc: set[str],
+) -> tuple[dict[bytes | None, list[_LayoutNode]], dict[str, bytes | None], set[bytes], set[bytes], list[str]]:
+    deleted_uuids: set[bytes] = set()
+    deleted_actual: list[str] = []
+    surviving_folders: set[bytes] = set()
+    for trk in session.tracks:
+        t_uuid = bytes.fromhex(trk.uuid_hex) if trk.uuid_hex else b""
+        if trk.name.lower() in delete_lc:
+            if t_uuid:
+                deleted_uuids.add(t_uuid)
+            deleted_actual.append(trk.name)
+        elif trk.track_type in _FOLDER_TRACK_TYPES and t_uuid:
+            surviving_folders.add(t_uuid)
+
+    siblings: dict[bytes | None, list[_LayoutNode]] = {}
+    existing_parent: dict[str, bytes | None] = {}
+    for old_idx, trk in enumerate(session.tracks):
+        if trk.name.lower() in delete_lc:
+            continue
+        t_uuid = bytes.fromhex(trk.uuid_hex) if trk.uuid_hex else b""
+        p_uid: bytes | None = None
+        if trk.parent_folder_uuid:
+            try:
+                cand = normalize_ptx_uuid16(trk.parent_folder_uuid)
+                if cand in surviving_folders:
+                    p_uid = cand
+            except ValueError:
+                p_uid = None
+        key = trk.name.lower()
+        existing_parent[key] = p_uid
+        siblings.setdefault(p_uid, []).append(
+            _LayoutNode(key=key, slot=TrackSlotOp(old_index=old_idx), uuid16=t_uuid, is_folder=trk.track_type in _FOLDER_TRACK_TYPES)
+        )
+    return siblings, existing_parent, surviving_folders, deleted_uuids, deleted_actual
+
+
+def _flatten_layout_tree(
+    siblings: Mapping[bytes | None, Sequence[_LayoutNode]],
+    surviving_folders: set[bytes],
+    expected_new_count: int,
+) -> tuple[tuple[TrackSlotOp, ...], dict[int, int], dict[bytes, list[bytes]]]:
+    layout: list[TrackSlotOp] = []
+    old_to_new: dict[int, int] = {}
+    ordered_folder_children: dict[bytes, list[bytes]] = {f_uid: [] for f_uid in surviving_folders}
+    placed_new: set[bytes] = set()
+
+    def _emit(parent_uid: bytes | None, stack: set[bytes]) -> None:
+        children = siblings.get(parent_uid, ())
+        if parent_uid is not None:
+            ordered_folder_children[parent_uid] = [c.uuid16 for c in children if c.uuid16]
+        for child in children:
+            if child.slot.old_index is not None:
+                old_to_new[child.slot.old_index] = len(layout)
+            else:
+                placed_new.add(child.uuid16)
+            layout.append(child.slot)
+            if child.is_folder and child.uuid16:
+                if child.uuid16 in stack:
+                    raise PtxValidationError(f"Cycle detected in folder hierarchy at {child.key!r}")
+                _emit(child.uuid16, stack | {child.uuid16})
+
+    _emit(None, set())
+    if len(placed_new) != expected_new_count:
+        raise PtxValidationError(f"Placed {len(placed_new)}/{expected_new_count} requested tracks; check parent folder references")
+    return tuple(layout), old_to_new, ordered_folder_children
 
 
 def _compute_unified_layout(
     session: PtxSession,
     new_specs: Sequence[NewAudioTrackSpec],
     delete_names: Sequence[str],
-) -> tuple[tuple[TrackSlotOp, ...], dict[int, int], dict[bytes, list[bytes]], frozenset[bytes], tuple[str, ...]]:
-    """Build final ordered track slots, old->new index map, folder insertions, and deleted UUIDs."""
-    delete_lc = {n.lower() for n in delete_names}
-    by_folder: dict[bytes, list[NewAudioTrackSpec]] = {}
-    top_level_new: list[NewAudioTrackSpec] = []
-    for spec in new_specs:
-        if spec.parent_folder_uuid16 is None:
-            top_level_new.append(spec)
-        else:
-            by_folder.setdefault(spec.parent_folder_uuid16, []).append(spec)
-
-    layout: list[TrackSlotOp] = []
-    old_to_new: dict[int, int] = {}
+) -> tuple[
+    tuple[TrackSlotOp, ...],
+    dict[int, int],
+    dict[bytes, list[bytes]],
+    dict[bytes, list[bytes]],
+    frozenset[bytes],
+    tuple[str, ...],
+]:
+    """Build final tree-ordered track slots, old->new map, folder insertions, exact 0x210C order, and deleted UUIDs."""
+    siblings, existing_parent, surviving_folders, deleted_uuids, deleted_actual = _build_surviving_track_tree(
+        session, {n.lower() for n in delete_names},
+    )
+    eff_parents = _resolve_new_spec_parents(new_specs, existing_parent)
+    by_start: dict[bytes | None, list[_LayoutNode]] = {}
+    by_end: dict[bytes | None, list[_LayoutNode]] = {}
+    by_anchored: dict[bytes | None, list[tuple[NewAudioTrackSpec, _LayoutNode]]] = {}
     folder_insertions: dict[bytes, list[bytes]] = {}
-    deleted_uuids: set[bytes] = set()
-    deleted_actual: list[str] = []
-    placed_uuids: set[bytes] = set()
+    for spec in new_specs:
+        p_uid = eff_parents[spec.track_name.lower()]
+        node = _LayoutNode(
+            key=spec.track_name.lower(), slot=TrackSlotOp(new_track=spec),
+            uuid16=spec.track_uuid16, is_folder=spec.track_type in _FOLDER_TRACK_TYPES,
+        )
+        if p_uid is not None:
+            folder_insertions.setdefault(p_uid, []).append(spec.track_uuid16)
+        if spec.insert_before_name is not None or spec.insert_after_name is not None:
+            by_anchored.setdefault(p_uid, []).append((spec, node))
+        elif p_uid is not None and spec.folder_position == "start":
+            by_start.setdefault(p_uid, []).append(node)
+        else:
+            by_end.setdefault(p_uid, []).append(node)
 
-    def _emit_children(folder_uuid: bytes, stack: set[bytes]) -> None:
-        children = by_folder.get(folder_uuid)
-        if not children:
-            return
-        folder_insertions[folder_uuid] = [c.track_uuid16 for c in children]
-        for child in children:
-            if child.track_uuid16 in stack:
-                raise PtxValidationError(f"Cycle detected in new folder hierarchy at {child.track_name!r}")
-            layout.append(TrackSlotOp(new_track=child))
-            placed_uuids.add(child.track_uuid16)
-            if child.track_type in _FOLDER_TRACK_TYPES:
-                _emit_children(child.track_uuid16, stack | {child.track_uuid16})
+    for p_uid in set(siblings) | set(by_start) | set(by_end) | set(by_anchored):
+        sib_list = siblings.setdefault(p_uid, [])
+        if p_uid in by_start:
+            sib_list[:0] = by_start[p_uid]
+        if p_uid in by_end:
+            sib_list.extend(by_end[p_uid])
+        if p_uid in by_anchored:
+            _insert_anchored_siblings(sib_list, by_anchored[p_uid])
 
-    for old_idx, trk in enumerate(session.tracks):
-        t_uuid = bytes.fromhex(trk.uuid_hex) if trk.uuid_hex else b""
-        if trk.name.lower() in delete_lc:
-            if t_uuid:
-                deleted_uuids.add(t_uuid)
-            deleted_actual.append(trk.name)
-            continue
-        old_to_new[old_idx] = len(layout)
-        layout.append(TrackSlotOp(old_index=old_idx))
-        if t_uuid:
-            _emit_children(t_uuid, {t_uuid})
-    for spec in top_level_new:
-        layout.append(TrackSlotOp(new_track=spec))
-        placed_uuids.add(spec.track_uuid16)
-        if spec.track_type in _FOLDER_TRACK_TYPES:
-            _emit_children(spec.track_uuid16, {spec.track_uuid16})
-    if len(placed_uuids) != len(new_specs):
-        raise PtxValidationError(f"Placed {len(placed_uuids)}/{len(new_specs)} requested tracks; check parent folder references")
-    return tuple(layout), old_to_new, folder_insertions, frozenset(deleted_uuids), tuple(deleted_actual)
+    layout, old_to_new, ordered_folder_children = _flatten_layout_tree(siblings, surviving_folders, len(new_specs))
+    return layout, old_to_new, folder_insertions, ordered_folder_children, frozenset(deleted_uuids), tuple(deleted_actual)
 
 
 def _assemble_chunks_with_insertions(
@@ -440,7 +576,12 @@ def _apply_structural_mutations(dec_base: bytes, top_chunks: Sequence[PtxChunk],
             by_tag.get(0x1058) or _empty_optional_chunk(0x1058), plan.new_specs, midi_survival=plan.midi_survival,
         )
     if 0x210C in by_tag or plan.folder_insertions:
-        replacements[0x210C] = mutate_210c_folders(by_tag.get(0x210C) or _empty_optional_chunk(0x210C), plan.folder_insertions, set(plan.deleted_uuids))
+        replacements[0x210C] = mutate_210c_folders(
+            by_tag.get(0x210C) or _empty_optional_chunk(0x210C),
+            plan.folder_insertions,
+            set(plan.deleted_uuids),
+            ordered_folder_children=plan.ordered_folder_children,
+        )
     if 0x2637 not in by_tag and req.clip_gains_db:
         replacements[0x2637] = _empty_optional_chunk(0x2637)
     if 0x2030 not in by_tag and req.markers:
@@ -666,12 +807,13 @@ def build_offline_ptx_buffer(
                 key=lambda item: (order_map.get(item[1].track_name.lower(), len(order_map)), item[0]),
             )
         )
-    layout, old_to_new, folder_insertions, deleted_uuids, deleted_actual = _compute_unified_layout(
+    layout, old_to_new, folder_insertions, ordered_folder_children, deleted_uuids, deleted_actual = _compute_unified_layout(
         session, new_specs, request.delete_track_names,
     )
     mut_plan = _StructuralMutationPlan(
         old_track_count=len(session.tracks), request=request, new_specs=new_specs, clips=clips,
         layout=layout, old_to_new=old_to_new, folder_insertions=folder_insertions,
+        ordered_folder_children=ordered_folder_children,
         deleted_uuids=deleted_uuids, survival=survival, midi_survival=midi_survival,
     )
     mutated_buf = PtxBuffer(_apply_structural_mutations(dec_base, top_chunks, mut_plan), base_buf.xor_delta, base_buf.k0)
