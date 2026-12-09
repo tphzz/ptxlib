@@ -6,6 +6,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 import json
 import math
+import re
 import struct
 from typing import Any, NoReturn, TypedDict
 import xml.etree.ElementTree as ET
@@ -365,13 +366,40 @@ def parse_vc2_xml_params(payload: bytes, *, max_xml_bytes: int = 4 * 1024 * 1024
     return _extract_vc2_params_from_root(parsed[1]) if parsed is not None else None
 
 
+_JSON_STRUCTURAL_RE = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*(?:(")|\\?$)|[{\[\]}]', re.DOTALL)
+
+
 def _reject_non_finite_json(token: str) -> NoReturn:
     raise ValueError(f"Non-finite JSON constant: {token}")
 
 
-def decode_zip_json(payload: bytes, *, max_uncompressed_bytes: int = 4 * 1024 * 1024) -> Any | None:
-    """Safely decompress and parse a ``ZIP `` zlib-compressed JSON payload (bomb-bounded)."""
-    if max_uncompressed_bytes <= 0 or len(payload) <= 4 or not payload.startswith(b"ZIP "):
+def _exceeds_json_depth(text: str, max_depth: int) -> bool:
+    depth = 0
+    for match in _JSON_STRUCTURAL_RE.finditer(text):
+        token = match.group(0)
+        if token[0] == '"':
+            if match.group(1) is None:
+                return True
+            continue
+        if token == "{" or token == "[":
+            depth += 1
+            if depth > max_depth:
+                return True
+        else:
+            depth -= 1
+            if depth < 0:
+                return True
+    return depth != 0
+
+
+def decode_zip_json(
+    payload: bytes,
+    *,
+    max_uncompressed_bytes: int = 4 * 1024 * 1024,
+    max_depth: int = 128,
+) -> Any | None:
+    """Safely decompress and parse a ``ZIP `` zlib-compressed JSON payload (bomb- and depth-bounded)."""
+    if max_uncompressed_bytes <= 0 or max_depth <= 0 or len(payload) <= 4 or not payload.startswith(b"ZIP "):
         return None
     decompressor = zlib.decompressobj()
     try:
@@ -387,6 +415,8 @@ def decode_zip_json(payload: bytes, *, max_uncompressed_bytes: int = 4 * 1024 * 
         return None
     try:
         text = raw.decode("utf-8").lstrip(" \t\r\n\x00")
+        if _exceeds_json_depth(text, max_depth):
+            return None
         obj, end = json.JSONDecoder(parse_constant=_reject_non_finite_json).raw_decode(text)
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
         return None

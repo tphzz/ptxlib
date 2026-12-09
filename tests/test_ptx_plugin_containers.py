@@ -111,6 +111,15 @@ def test_decode_zip_json_valid_padding_corrupt_truncated_and_bomb_guards():
     assert decode_zip_json(valid, max_uncompressed_bytes=-5) is None
     deep = b"ZIP " + zlib.compress(b"[" * 5000 + b"]" * 5000)
     assert decode_zip_json(deep) is None
+    nested_2 = b"ZIP " + zlib.compress(b"[[1]]")
+    assert decode_zip_json(nested_2, max_depth=2) == [[1]]
+    assert decode_zip_json(nested_2, max_depth=1) is None
+    assert decode_zip_json(nested_2, max_depth=0) is None
+    assert decode_zip_json(nested_2, max_depth=-1) is None
+    brackets_in_str = b"ZIP " + zlib.compress(json.dumps({"s": 'a"[[[[[b\\'}).encode("utf-8"))
+    assert decode_zip_json(brackets_in_str, max_depth=1) == {"s": 'a"[[[[[b\\'}
+    unclosed_escaped = b"ZIP " + zlib.compress(b'"' + (b'\\"' * 20_000))
+    assert decode_zip_json(unclosed_escaped) is None
     comp_ok = zlib.compress(b'{"a":1}')
     assert decode_zip_json(b"ZIP " + comp_ok[:-2]) is None
     assert decode_zip_json(b"ZIP " + comp_ok[:-4]) is None
