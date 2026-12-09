@@ -13,9 +13,44 @@ Pure-Python, zero-dependency library and CLI for reading, analyzing, patching, s
 
 ## Installation
 
+Requires Python 3.11+ (zero third-party dependencies, no `git` required when installing from release archives).
+
+### Global CLI Tool (Recommended)
+
+Install `ptxlib` once into an isolated environment so the `ptxlib` command is available from any directory:
+
 ```bash
-pip install "ptxlib @ git+https://github.com/tphzz/ptxlib.git@v0.1.0"
+# Using uv (recommended)
+uv tool install "ptxlib @ https://github.com/tphzz/ptxlib/archive/refs/tags/v0.1.0.zip"
+
+# Using pipx
+pipx install "https://github.com/tphzz/ptxlib/archive/refs/tags/v0.1.0.zip"
 ```
+
+*(If `uv` notes that its tool bin directory is not on your `PATH`, run `uv tool update-shell` once and reopen your terminal.)*
+
+Or run without installing via `uvx`:
+
+```bash
+uvx --from "https://github.com/tphzz/ptxlib/archive/refs/tags/v0.1.0.zip" ptxlib --help
+```
+
+### Python Library
+
+```bash
+# Into your active virtual environment (or add --user for a user install)
+pip install "ptxlib @ https://github.com/tphzz/ptxlib/archive/refs/tags/v0.1.0.zip"
+```
+
+Or pin it in `pyproject.toml`:
+
+```toml
+dependencies = [
+    "ptxlib @ https://github.com/tphzz/ptxlib/archive/refs/tags/v0.1.0.zip",
+]
+```
+
+To track the latest `main` branch instead of a release tag, use `"git+https://github.com/tphzz/ptxlib.git"`.
 
 ## Quick Start
 
@@ -26,7 +61,7 @@ from ptxlib import PtxSession, build_routing_html_payload, export_routing_html
 sess = PtxSession.open("MixTemplate.ptx")
 print(sess.info.sample_rate, len(sess.tracks))
 
-# Deterministic self-contained interactive HTML routing graph
+# Deterministic self-contained interactive HTML Signal Flow Explorer
 Path("routing.html").write_text(sess.to_routing_html(), encoding="utf-8")
 
 # Or structured JSON payload for custom web frontends / Pyodide
@@ -36,11 +71,32 @@ payload = build_routing_html_payload(sess)
 ## CLI Usage
 
 ```bash
+# Session summary & 0x0002 structural integrity
 ptxlib info MixTemplate.ptx
-ptxlib graph MixTemplate.ptx --format html -o routing.html
-ptxlib plugins MixTemplate.ptx --diffs-only
+
+# Self-contained offline HTML Signal Flow Explorer (html is the default format)
+ptxlib graph MixTemplate.ptx -o routing.html
+ptxlib graph MixTemplate.ptx --format mermaid --no-sends -o routing_main.mmd
+ptxlib graph MixTemplate.ptx --format graphml -o routing.graphml
+ptxlib graph MixTemplate.ptx --format json --focus "MIX BUS" -o mix_focus.json
+
+# Inspect decoded AAX plugin states & identical-state clusters
+ptxlib plugins MixTemplate.ptx
+ptxlib plugins MixTemplate.ptx --plugin "Pro-Q 4" --diffs-only
+
+# Semantic + multi-subchunk state-hash + top-level chunk diff
 ptxlib diff MixTemplate_v1.ptx MixTemplate_v2.ptx
+
+# Immutable-source offline patch (creates MixTemplate_updated.ptx, never modifies source)
 ptxlib patch MixTemplate.ptx recipe.json --suffix updated
+```
+
+## AI Agent Skill
+
+A companion portable Agent Skill (`ptx-assistant`) for Claude Code, OpenCode, Antigravity, and Codex is available in [tphzz/tphzz-skills](https://github.com/tphzz/tphzz-skills):
+
+```bash
+npx skills add tphzz/tphzz-skills
 ```
 
 ## License
