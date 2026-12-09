@@ -1,0 +1,45 @@
+name: CI
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Set up Python ${{ matrix.python-version }}
+        run: uv python install ${{ matrix.python-version }}
+      - name: Sync dev dependencies
+        run: uv sync --python ${{ matrix.python-version }}
+      - name: Ruff check
+        run: uv run --python ${{ matrix.python-version }} ruff check src tests
+      - name: Mypy check
+        run: uv run --python ${{ matrix.python-version }} mypy src
+      - name: Pytest
+        run: uv run --python ${{ matrix.python-version }} pytest -q
+      - name: Build & verify isolated wheel
+        run: |
+          uv build
+          uv run --no-project --python ${{ matrix.python-version }} --with dist/ptxlib-*.whl ptxlib --help
+          uv run --no-project --python ${{ matrix.python-version }} --with dist/ptxlib-*.whl python -c "
+          import ptxlib
+          from ptxlib import PtxSessionBuilder, PtxSession, build_routing_html_payload, export_routing_html
+          b = PtxSessionBuilder(sample_rate=48000, bit_depth=24, tempo=120.0)
+          b.add_audio_track('Lead', format='Stereo')
+          sess = PtxSession.from_bytes(b.to_bytes())
+          assert len(build_routing_html_payload(sess)['nodes']) >= 1
+          assert '<!DOCTYPE html>' in export_routing_html(sess)
+          print('Wheel smoke test OK:', ptxlib.__version__)
+          "
