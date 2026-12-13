@@ -33,6 +33,7 @@ from .models import (
     TrackRef,
 )
 from .patch_automation import (
+    patch_add_automation_point_on_buffer,
     patch_clip_gain_curve_on_buffer,
     patch_plugin_automation_on_buffer,
     patch_send_automation_on_buffer,
@@ -42,13 +43,17 @@ from .patch_clip_ops import (
     patch_add_playlist_on_buffer,
     patch_clip_loop_on_buffer,
     patch_create_clip_group_on_buffer,
+    patch_create_empty_clip_group_on_buffer,
+    patch_create_subclip_on_buffer,
     patch_delete_clip_on_buffer,
     patch_dissolve_clip_group_on_buffer,
     patch_fix_anonymous_playlists_on_buffer,
+    patch_keep_clip_regions_on_buffer,
     patch_move_clip_on_buffer,
     patch_place_clip_on_buffer,
     patch_set_sync_point_on_buffer,
     patch_split_clip_on_buffer,
+    patch_split_with_crossfade_on_buffer,
     patch_trim_clip_on_buffer,
 )
 from .patch_clips import (
@@ -64,6 +69,10 @@ from .patch_inserts import (
     patch_insert_state_on_buffer,
     patch_remove_insert_on_buffer,
     patch_set_insert_params_on_buffer,
+)
+from .patch_media import (
+    patch_import_audio_on_buffer,
+    patch_relink_clip_on_buffer,
 )
 from .patch_midi import (
     patch_add_midi_clip_on_buffer,
@@ -235,7 +244,7 @@ class PtxPatchBuilder:
         return self
 
     def set_clip_gains(
-        self, track_clip_gains_db: Mapping[str, float], *, skip_empty_tracks: bool = False
+        self, track_clip_gains_db: Mapping[str, float | str], *, skip_empty_tracks: bool = False
     ) -> Self:
         gains = dict(track_clip_gains_db)
         if not gains:
@@ -521,7 +530,7 @@ class PtxPatchBuilder:
         self._steps.append(_step)
         return self
 
-    def set_clip_gain_at(self, track_name: str, clip_start_sample: int, gain_db: float) -> Self:
+    def set_clip_gain_at(self, track_name: str, clip_start_sample: int, gain_db: float | str) -> Self:
         """Set clip gain (dB) on the clip starting at *clip_start_sample* (allocating a dedicated curve if needed)."""
         def _step(ptx_buf: PtxBuffer, summary: PatchSummary) -> None:
             _merge_track_summary(
@@ -539,13 +548,33 @@ class PtxPatchBuilder:
         points: Sequence[tuple[int, float]],
         *,
         timebase: str = "Samples",
+        merge: bool = False,
     ) -> Self:
-        """Write a multi-point clip-gain curve onto the clip at *clip_start_sample*."""
+        """Write or merge a multi-point clip-gain curve onto the clip at *clip_start_sample*."""
         pts = list(points)
 
         def _step(ptx_buf: PtxBuffer, summary: PatchSummary) -> None:
-            if not pts:
+            if not pts and not merge:
                 raise PtxValidationError("Clip gain curve requires at least one breakpoint")
+            if merge:
+                trk = ptx_buf.session.track(track_name)
+                plcs = [c for c in trk.clips if not c.is_compound and c.start_sample == clip_start_sample]
+                if not plcs:
+                    raise PtxNotFoundError(f"No clip at sample {clip_start_sample} on track {track_name!r}")
+                existing_cvs = sorted({
+                    ptx_buf.session.clips[p.clip_index].clip_gain_curve_index
+                    for p in plcs
+                    if 0 <= p.clip_index < len(ptx_buf.session.clips)
+                    and ptx_buf.session.clips[p.clip_index].clip_gain_curve_index >= 0
+                })
+                if existing_cvs:
+                    for cv in existing_cvs:
+                        summary["automation"].append(
+                            patch_clip_gain_curve_on_buffer(ptx_buf, cv, pts, timebase=timebase, merge=True)
+                        )
+                    return
+                if not pts:
+                    return
             first_db = float(pts[0][1])
             res = patch_clip_gain_at_on_buffer(ptx_buf, track_name, clip_start_sample, first_db)
             first_entry: dict[str, Any] = next(iter(res.values()), {})
@@ -560,7 +589,9 @@ class PtxPatchBuilder:
                     f"Could not allocate clip gain curve at sample {clip_start_sample} on track {track_name!r}"
                 )
             for cv in curve_idxs:
-                summary["automation"].append(patch_clip_gain_curve_on_buffer(ptx_buf, cv, pts, timebase=timebase))
+                summary["automation"].append(
+                    patch_clip_gain_curve_on_buffer(ptx_buf, cv, pts, timebase=timebase, merge=False)
+                )
 
         self._steps.append(_step)
         return self
@@ -653,6 +684,7 @@ class PtxPatchBuilder:
         color_index: int = 0,
         color_rgb: tuple[int, int, int] | None = None,
         track: TrackRef | None = None,
+        ruler: str | int = 0,
         zoom_settings: bool = False,
         pre_post_roll_times: bool = False,
         track_visibility: bool = False,
@@ -665,7 +697,7 @@ class PtxPatchBuilder:
                 ptx_buf, name, start_pos,
                 number=number, end_pos=end_pos, reference=reference,
                 time_properties=time_properties, comments=comments,
-                color_index=color_index, color_rgb=color_rgb, track=track,
+                color_index=color_index, color_rgb=color_rgb, track=track, ruler=ruler,
                 zoom_settings=zoom_settings, pre_post_roll_times=pre_post_roll_times,
                 track_visibility=track_visibility, track_heights=track_heights,
                 group_enables=group_enables, window_configuration=window_configuration,
@@ -891,12 +923,30 @@ class PtxPatchBuilder:
         points: Sequence[PtxAutomationPoint | tuple[int, float]],
         *,
         timebase: str | None = None,
+        merge: bool = False,
     ) -> Self:
         pts = list(points)
 
         def _step(ptx_buf: PtxBuffer, summary: PatchSummary) -> None:
             summary["automation"].append(
-                patch_track_automation_on_buffer(ptx_buf, track_ref, parameter, pts, timebase=timebase)
+                patch_track_automation_on_buffer(ptx_buf, track_ref, parameter, pts, timebase=timebase, merge=merge)
+            )
+
+        self._steps.append(_step)
+        return self
+
+    def add_automation_point(
+        self,
+        track_ref: TrackRef,
+        parameter: str,
+        position: int,
+        value: float,
+        *,
+        timebase: str | None = None,
+    ) -> Self:
+        def _step(ptx_buf: PtxBuffer, summary: PatchSummary) -> None:
+            summary["automation"].append(
+                patch_add_automation_point_on_buffer(ptx_buf, track_ref, parameter, position, value, timebase=timebase)
             )
 
         self._steps.append(_step)
@@ -910,12 +960,13 @@ class PtxPatchBuilder:
         points: Sequence[PtxAutomationPoint | tuple[int, float]],
         *,
         timebase: str | None = None,
+        merge: bool = False,
     ) -> Self:
         pts = list(points)
 
         def _step(ptx_buf: PtxBuffer, summary: PatchSummary) -> None:
             summary["automation"].append(
-                patch_send_automation_on_buffer(ptx_buf, track_ref, slot, parameter, pts, timebase=timebase)
+                patch_send_automation_on_buffer(ptx_buf, track_ref, slot, parameter, pts, timebase=timebase, merge=merge)
             )
 
         self._steps.append(_step)
@@ -927,12 +978,13 @@ class PtxPatchBuilder:
         points: Sequence[tuple[int, float]],
         *,
         timebase: str = "Samples",
+        merge: bool = False,
     ) -> Self:
         pts = list(points)
 
         def _step(ptx_buf: PtxBuffer, summary: PatchSummary) -> None:
             summary["automation"].append(
-                patch_clip_gain_curve_on_buffer(ptx_buf, curve_index, pts, timebase=timebase)
+                patch_clip_gain_curve_on_buffer(ptx_buf, curve_index, pts, timebase=timebase, merge=merge)
             )
 
         self._steps.append(_step)
@@ -950,6 +1002,7 @@ class PtxPatchBuilder:
         timebase: str | None = None,
         meta4: bytes | None = None,
         discrete_steps: int | None = None,
+        merge: bool = False,
     ) -> Self:
         pts = list(points)
 
@@ -958,7 +1011,7 @@ class PtxPatchBuilder:
                 patch_plugin_automation_on_buffer(
                     ptx_buf, track_ref, slot, param_id, pts,
                     param_name=param_name, param_index=param_index,
-                    timebase=timebase, meta4=meta4, discrete_steps=discrete_steps,
+                    timebase=timebase, meta4=meta4, discrete_steps=discrete_steps, merge=merge,
                 )
             )
 
@@ -1028,6 +1081,79 @@ class PtxPatchBuilder:
     def split_clip(self, track_ref: TrackRef, start_sample: int, split_at_sample: int) -> Self:
         def _step(ptx_buf: PtxBuffer, summary: PatchSummary) -> None:
             summary["clip_ops"].append(patch_split_clip_on_buffer(ptx_buf, track_ref, start_sample, split_at_sample))
+
+        self._steps.append(_step)
+        return self
+
+    def split_with_crossfade(
+        self,
+        track_ref: TrackRef,
+        start_sample: int,
+        split_at_sample: int,
+        total_samples: int,
+        *,
+        pre_samples: int | None = None,
+        crossfade_link: str = "equal_power",
+    ) -> Self:
+        def _step(ptx_buf: PtxBuffer, summary: PatchSummary) -> None:
+            summary["clip_ops"].append(
+                patch_split_with_crossfade_on_buffer(
+                    ptx_buf, track_ref, start_sample, split_at_sample, total_samples,
+                    pre_samples=pre_samples, crossfade_link=crossfade_link,
+                )
+            )
+
+        self._steps.append(_step)
+        return self
+
+    def create_subclip(
+        self,
+        source_clip: str | int,
+        new_name: str,
+        source_offset_samples: int,
+        length_samples: int,
+        *,
+        sync_point_samples: int = 0,
+    ) -> Self:
+        def _step(ptx_buf: PtxBuffer, summary: PatchSummary) -> None:
+            summary["clip_ops"].append(
+                patch_create_subclip_on_buffer(
+                    ptx_buf, source_clip, new_name, source_offset_samples, length_samples,
+                    sync_point_samples=sync_point_samples,
+                )
+            )
+
+        self._steps.append(_step)
+        return self
+
+    def keep_clip_regions(
+        self,
+        track_ref: TrackRef,
+        start_sample: int,
+        regions: Sequence[tuple[int, int]],
+        *,
+        fragment_names: Sequence[str] | None = None,
+    ) -> Self:
+        reg_list = list(regions)
+        names_list = list(fragment_names) if fragment_names is not None else None
+
+        def _step(ptx_buf: PtxBuffer, summary: PatchSummary) -> None:
+            summary["clip_ops"].append(
+                patch_keep_clip_regions_on_buffer(
+                    ptx_buf, track_ref, start_sample, reg_list, fragment_names=names_list,
+                )
+            )
+
+        self._steps.append(_step)
+        return self
+
+    def create_empty_clip_group(
+        self, track_ref: TrackRef, start_sample: int, end_sample: int, group_name: str
+    ) -> Self:
+        def _step(ptx_buf: PtxBuffer, summary: PatchSummary) -> None:
+            summary["clip_ops"].append(
+                patch_create_empty_clip_group_on_buffer(ptx_buf, track_ref, start_sample, end_sample, group_name)
+            )
 
         self._steps.append(_step)
         return self
@@ -1154,6 +1280,63 @@ class PtxPatchBuilder:
 
         def _step(ptx_buf: PtxBuffer, summary: PatchSummary) -> None:
             summary["inserts"].append(patch_set_insert_params_on_buffer(ptx_buf, track_ref, slot, copied))
+
+        self._steps.append(_step)
+        return self
+
+    def import_audio(
+        self,
+        track_ref: TrackRef,
+        audio_path: str | Path,
+        start_sample: int = 0,
+        *,
+        clip_name: str | None = None,
+        source_offset: int = 0,
+        length_samples: int | None = None,
+        spot_to_bwf: bool = False,
+        session_dir: str | Path | None = None,
+        volume_serial_u32: int = 0x12345678,
+        volume_label: str = "Audio",
+    ) -> Self:
+        """Import a WAV/AIFF audio file into an existing session and place it onto *track_ref*."""
+        def _step(ptx_buf: PtxBuffer, summary: PatchSummary) -> None:
+            summary["clip_ops"].append(
+                patch_import_audio_on_buffer(
+                    ptx_buf, track_ref, audio_path, start_sample,
+                    clip_name=clip_name, source_offset=source_offset, length_samples=length_samples,
+                    spot_to_bwf=spot_to_bwf, session_dir=session_dir,
+                    volume_serial_u32=volume_serial_u32, volume_label=volume_label,
+                )
+            )
+
+        self._steps.append(_step)
+        return self
+
+    def relink_clip(
+        self,
+        track_ref: TrackRef,
+        start_sample: int,
+        *,
+        source_audio_path: str | Path,
+        new_audio_path: str | Path,
+        new_clip_name: str | None = None,
+        replacement_audio_path: str | Path | None = None,
+        clip_name: str | None = None,
+        session_dir: str | Path | None = None,
+        volume_serial_u32: int = 0x12345678,
+        volume_label: str = "Audio",
+    ) -> Self:
+        """Clone a WAV with fresh BWF/Pro Tools identity and relink only the selected clip placement."""
+        def _step(ptx_buf: PtxBuffer, summary: PatchSummary) -> None:
+            summary["clip_ops"].append(
+                patch_relink_clip_on_buffer(
+                    ptx_buf, track_ref, start_sample,
+                    source_audio_path=source_audio_path, new_audio_path=new_audio_path,
+                    new_clip_name=new_clip_name, replacement_audio_path=replacement_audio_path,
+                    clip_name=clip_name, session_dir=session_dir,
+                    volume_serial_u32=volume_serial_u32, volume_label=volume_label,
+                )
+            )
 
         self._steps.append(_step)
         return self

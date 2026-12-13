@@ -1036,8 +1036,9 @@ def build_audio_file_entry_1003(
     smpte_umid32: bytes,
     filetime_u64: int,
     tree_node_index: int,
+    format_code: int = 0x03,
 ) -> bytes:
-    """Build a ``0x1004`` -> ``0x1003`` (v9) WAV audio file descriptor with BWF/UMID linkage."""
+    """Build a ``0x1004`` -> ``0x1003`` (v9) WAV/AIFF audio file descriptor with BWF/UMID linkage."""
     _check_bytes_len(file_id8, 8, "file_id8")
     _check_bytes_len(smpte_umid32, 32, "smpte_umid32")
     _check_uint(filetime_u64, 0xFFFF_FFFF_FFFF_FFFF, "filetime_u64")
@@ -1045,7 +1046,7 @@ def build_audio_file_entry_1003(
     tail16 = b"\x00\x00\x00\x00\x00\x00\x00\x2a" + file_id8
     c1001 = serialize_audio_desc_1001(
         sample_rate, channels, bit_depth, length_samples,
-        format_code=0x03, tail16=tail16, version=2,
+        format_code=format_code, tail16=tail16, version=2,
     )
     c1033 = build_zchunk(0x1033, b"", version=2)
     c4301 = build_zchunk(0x4301, b"\x00" * 32, version=1)
@@ -1106,6 +1107,7 @@ def build_whole_file_clip_2629(
     sync_point_samples: int = 0,
     orig_timestamp: int = 0,
     user_timestamp: int = 0,
+    is_virtual: bool = False,
 ) -> bytes:
     """Build a ``0x262A`` -> ``0x2629`` (v11) whole-file or sub-clip audio descriptor."""
     _check_bytes_len(clip_guid16, 16, "clip_guid16")
@@ -1121,6 +1123,7 @@ def build_whole_file_clip_2629(
             sync_point_samples,
             orig_timestamp=orig_timestamp,
             user_timestamp=user_timestamp,
+            is_virtual=is_virtual,
         )
         + struct.pack("<H", color_index)
         + struct.pack("<IHHH", 0, 0xFFFF, 4, 4)

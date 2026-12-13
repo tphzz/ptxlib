@@ -6,6 +6,7 @@ import base64
 import bisect
 from dataclasses import dataclass, field
 from pathlib import Path
+import struct
 from typing import Any, Literal, Protocol, TypedDict
 
 PTX_MAGIC = b"\x030010111100101011"
@@ -242,6 +243,34 @@ RECORD_MODE_MAP: dict[int, str] = {
     3: "QuickPunch",
 }
 
+# Exact rational frame rates for all 19 Pro Tools 0x204d codes:
+# code -> (fps_numerator, fps_denominator, nominal_fps, is_drop_frame)
+FPS_EXACT_RATIOS: dict[int, tuple[int, int, int, bool]] = {
+    1: (24, 1, 24, False),
+    2: (25, 1, 25, False),
+    3: (30000, 1001, 30, False),
+    5: (30000, 1001, 30, True),
+    7: (30, 1, 30, False),
+    8: (30, 1, 30, True),
+    9: (24000, 1001, 24, False),
+    10: (50, 1, 50, False),
+    11: (60000, 1001, 60, False),
+    12: (60000, 1001, 60, True),
+    13: (60, 1, 60, False),
+    14: (60, 1, 60, True),
+    15: (48000, 1001, 48, False),
+    16: (48, 1, 48, False),
+    17: (100, 1, 100, False),
+    18: (120000, 1001, 120, False),
+    19: (120000, 1001, 120, True),
+    20: (120, 1, 120, False),
+    21: (120, 1, 120, True),
+}
+
+# Native Pro Tools IEEE-754 float32 sentinel written to 0x2637 for -inf Clip Gain (~ -290.21 dB).
+CLIP_GAIN_NEG_INF_BYTES: bytes = bytes.fromhex("f41a91c3")
+CLIP_GAIN_NEG_INF_DB: float = struct.unpack("<f", CLIP_GAIN_NEG_INF_BYTES)[0]
+
 # All 19 Pro Tools SMPTE timecode frame-rate codes observed in 0x204d / 0x204b:
 # code -> (real_fps, nominal_fps, label, is_drop_frame)
 FPS_CODE_MAP: dict[int, tuple[float, int, str, bool]] = {
@@ -402,6 +431,15 @@ class PtxKeySignature:
 
 
 @dataclass
+class PtxMarkerRuler:
+    """Marker ruler entry decoded from ``0x2519`` -> ``0x251B`` -> ``0x251C``."""
+
+    ruler_id: int
+    name: str
+    is_populated: bool = False
+
+
+@dataclass
 class PtxMarker:
     """Memory location / marker entry from ``0x2030`` -> ``0x2077``."""
 
@@ -419,6 +457,8 @@ class PtxMarker:
     location: str = "MainRuler"
     track_index: int | None = None
     track_name: str = ""
+    ruler_id: int = 0
+    ruler_name: str = ""
     zoom_settings: bool = False
     pre_post_roll_times: bool = False
     track_visibility: bool = False
@@ -953,6 +993,7 @@ class PtxClip:
     ara_modification_uuid: str = ""
     clip_gain_chunk_size: int = 0
     clip_gain_raw_b64: str = ""
+    is_virtual: bool = False
 
 
 @dataclass
@@ -1481,6 +1522,39 @@ class PtxRelinkReport:
     @property
     def missing_count(self) -> int:
         return sum(1 for i in self.issues if i.kind == "missing")
+
+
+@dataclass(frozen=True, slots=True)
+class PtxBwfMetadata:
+    """Decoded RIFF/WAVE, EBU Tech 3285 BWF (``bext``), and Pro Tools WAV companion chunk metadata."""
+
+    sample_rate: int
+    channels: int
+    bit_depth: int
+    length_samples: int
+    audio_format_tag: int
+    bwf_time_reference: int = 0
+    originator_reference: str = ""
+    origination_date: str = ""
+    origination_time: str = ""
+    umid64: bytes = b""
+    smpte_umid32: bytes = b""
+    file_id8: bytes = b""
+    minf_filetime: int = 0
+    regn_stem: str = ""
+    regn_time_references: tuple[int, int] = (0, 0)
+
+
+@dataclass(frozen=True, slots=True)
+class PtxRelinkWriteStatus:
+    """Read-only preflight result indicating whether a clip placement can be safely relinked."""
+
+    supported: bool
+    code: str
+    reason: str
+    track_name: str = ""
+    clip_index: int | None = None
+    audio_file_index: int | None = None
 
 
 @dataclass(frozen=True)

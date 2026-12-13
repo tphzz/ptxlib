@@ -653,6 +653,7 @@ def serialize_marker_2077(
     color_index: int = 0,
     color_rgb: tuple[int, int, int] | None = None,
     track_index: int = -1,
+    ruler_id: int = 0,
     marker_uuid16: bytes | None = None,
     zoom_settings: bool = False,
     pre_post_roll_times: bool = False,
@@ -681,14 +682,17 @@ def serialize_marker_2077(
     c4826_secondary = build_zchunk(0x4826, b"\x00" * 7, version=1)
     c4827 = build_zchunk(0x4827, b"\x00" * 28, version=1)
     comment_lp = encode_lp_str(comments)
+    if isinstance(ruler_id, bool) or not isinstance(ruler_id, int) or not (0 <= ruler_id <= 0xFFFF_FFFF):
+        raise PtxValidationError(f"Marker ruler_id out of u32 range: {ruler_id!r}")
     loc_type = 2 if track_index >= 0 else 0
+    eff_ruler_id = 0 if track_index >= 0 else ruler_id
     body = (
         struct.pack("<HBBH", number, ref_byte, prop_code, 0)
         + encode_lp_str(name) + struct.pack("<QQ", start_pos | tick_flag, end_val | tick_flag)
         + _MARKER_VIEW_DEFAULT_68 + comment_lp + _MARKER_MID_FLAGS_40
         + struct.pack("<HI", color_index, 9) + (c2506 * 9) + b"\x00\x00\x00\x00" + comment_lp
         + (b"\x00" * 13) + b"\xff\xff" + uid + (b"\xff" * 8) + struct.pack("<i", track_index)
-        + c4826_primary + c4826_secondary + c4827 + struct.pack("<II", loc_type, 0)
+        + c4826_primary + c4826_secondary + c4827 + struct.pack("<II", loc_type, eff_ruler_id)
     )
     return build_zchunk(0x2077, body, version=version)
 
@@ -747,6 +751,7 @@ def serialize_placement_104f(
     is_time_locked: bool = False,
     is_edit_locked: bool = False,
     is_compound: bool = False,
+    is_fade_linked: bool = False,
     version: int = 10,
 ) -> bytes:
     """Serialize a single 44-byte ``0x104f`` clip or fade placement Z-chunk."""
@@ -762,6 +767,7 @@ def serialize_placement_104f(
     elock_b = 1 if is_edit_locked else 0
     tlock_b = 1 if (is_time_locked or is_edit_locked) else 0
     comp_b = 1 if is_compound else 0
+    link_b = 1 if is_fade_linked else 0
     body = (
         bytes([mute_b, elock_b])
         + struct.pack("<I", clip_index)
@@ -770,7 +776,7 @@ def serialize_placement_104f(
         + struct.pack("<BH", flags, color_index)
         + bytes([comp_b, 0, 0, 0])
         + b"\xff" * 8
-        + bytes([tlock_b, 0, 0, 0, 0])
+        + bytes([tlock_b, 0, 0, link_b, 0])
     )
     return build_zchunk(0x104F, body, version=version)
 
@@ -918,6 +924,7 @@ def serialize_clip_core_2628_dims(
     *,
     orig_timestamp: int = 0,
     user_timestamp: int = 0,
+    is_virtual: bool = False,
 ) -> bytes:
     """Encode the 5-byte nibble header + minimal-width LE fields for a ``0x2628`` clip core."""
     b_start = _encode_min_le(start_sample, "start_sample")
@@ -926,7 +933,7 @@ def serialize_clip_core_2628_dims(
     b_orig = _encode_min_le(orig_timestamp, "orig_timestamp")
     b_user = _encode_min_le(user_timestamp, "user_timestamp")
     hdr = bytes([
-        0x00,
+        0x01 if is_virtual else 0x00,
         (len(b_start) << 4),
         (len(b_len) << 4) | len(b_sync),
         (len(b_orig) << 4) | len(b_user),

@@ -9,11 +9,14 @@ from typing import Protocol
 from .codec import format_timecode
 from .models import (
     FPS_CODE_MAP,
+    FPS_EXACT_RATIOS,
     RC_BASE_MAP,
     TICKS_PER_QUARTER,
     PtxMarker,
+    PtxMarkerRuler,
     PtxMeterEvent,
     PtxMidiPlacement,
+    PtxNotFoundError,
     PtxPlaylist,
     PtxSessionInfo,
     PtxTempoEvent,
@@ -21,6 +24,7 @@ from .models import (
     PtxVideoClip,
     PtxVideoPlacement,
 )
+from .units import samples_to_timecode_exact, timecode_to_samples_exact
 
 
 class PtxTimelineSource(Protocol):
@@ -171,31 +175,63 @@ class PtxTimeline:
     def samples_to_ticks(self, samples: int) -> int:
         return self.seconds_to_ticks(self.samples_to_seconds(samples))
 
+    def _scaled_start_frames(self) -> int:
+        info = self._session.info
+        if not info.start_frames or info.fps_code is None:
+            return 0
+        rc = info.fps_code
+        rc_base = RC_BASE_MAP.get(rc, rc)
+        tc_scale = (
+            max(1, FPS_CODE_MAP[rc][1] // FPS_CODE_MAP[rc_base][1])
+            if rc in FPS_CODE_MAP and rc_base in FPS_CODE_MAP
+            else 1
+        )
+        return info.start_frames * tc_scale
+
     def seconds_to_timecode(self, seconds: float, *, include_session_start: bool = True) -> str:
         if not math.isfinite(seconds):
             return ""
         info = self._session.info
         if info.fps_code is None or not info.frame_rate or info.frame_rate <= 0:
             return ""
-        base_frames = 0
-        if include_session_start and info.start_frames:
-            rc = info.fps_code
-            rc_base = RC_BASE_MAP.get(rc, rc)
-            tc_scale = (
-                max(1, FPS_CODE_MAP[rc][1] // FPS_CODE_MAP[rc_base][1])
-                if rc in FPS_CODE_MAP and rc_base in FPS_CODE_MAP
-                else 1
-            )
-            base_frames = info.start_frames * tc_scale
+        base_frames = self._scaled_start_frames() if include_session_start else 0
         total_frames = base_frames + round(seconds * info.frame_rate)
         if total_frames < 0:
             return ""
         return format_timecode(total_frames, info.fps_code)
 
     def samples_to_timecode(self, samples: int, *, include_session_start: bool = True) -> str:
+        info = self._session.info
+        sr = self.sample_rate
+        if info.fps_code in FPS_EXACT_RATIOS and sr > 0 and isinstance(samples, int) and not isinstance(samples, bool):
+            if samples < 0:
+                return ""
+            base_frames = self._scaled_start_frames() if include_session_start else 0
+            return samples_to_timecode_exact(samples, sr, info.fps_code, start_frames=base_frames)
         return self.seconds_to_timecode(
             self.samples_to_seconds(samples), include_session_start=include_session_start,
         )
+
+    def timecode_to_samples(self, tc: str, *, include_session_start: bool = True) -> int:
+        """Convert a SMPTE timecode string to integer audio samples using exact rational arithmetic."""
+        info = self._session.info
+        sr = self.sample_rate
+        if info.fps_code is None or info.fps_code not in FPS_EXACT_RATIOS:
+            raise PtxValidationError(f"Session has unsupported or missing fps_code: {info.fps_code!r}")
+        if sr <= 0:
+            raise PtxValidationError(f"Session has invalid sample_rate: {sr!r}")
+        base_frames = self._scaled_start_frames() if include_session_start else 0
+        return timecode_to_samples_exact(tc, sr, info.fps_code, start_frames=base_frames, is_duration=False)
+
+    def duration_to_samples(self, tc: str) -> int:
+        """Convert a SMPTE timecode duration (no drop-frame exclusions) to integer audio samples."""
+        info = self._session.info
+        sr = self.sample_rate
+        if info.fps_code is None or info.fps_code not in FPS_EXACT_RATIOS:
+            raise PtxValidationError(f"Session has unsupported or missing fps_code: {info.fps_code!r}")
+        if sr <= 0:
+            raise PtxValidationError(f"Session has invalid sample_rate: {sr!r}")
+        return timecode_to_samples_exact(tc, sr, info.fps_code, is_duration=True)
 
     def _normalized_meters(self) -> list[PtxMeterEvent]:
         meters = sorted(self._session.meter_events, key=lambda m: m.tick)
@@ -266,6 +302,20 @@ class PtxTimeline:
             return exact
         low = name.lower()
         return next((m for m in self._session.markers if m.name.lower() == low), None)
+
+    def markers_for_ruler(self, ruler: str | int) -> list[PtxMarker]:
+        """Return non-track markers belonging to marker ruler *ruler* (ordinal ID or exact name)."""
+        if isinstance(ruler, bool):
+            raise PtxValidationError(f"Invalid marker ruler reference: {ruler!r}")
+        if isinstance(ruler, int):
+            target_id = ruler
+        else:
+            rulers: list[PtxMarkerRuler] = getattr(self._session, "marker_rulers", [])
+            hit = next((r for r in rulers if r.name == ruler), None)
+            if hit is None:
+                raise PtxNotFoundError(f"Marker ruler {ruler!r} not found in session")
+            target_id = hit.ruler_id
+        return [m for m in self._session.markers if m.location != "Track" and m.ruler_id == target_id]
 
     def session_duration_seconds(self) -> float:
         max_sec = 0.0

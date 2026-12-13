@@ -51,7 +51,7 @@ class MidiSurvivalPlan:
 
 @dataclass(frozen=True)
 class AudioFileWriteSpec:
-    """Staged WAV file info needed to populate ``0x1004``."""
+    """Staged WAV/AIFF file info needed to populate ``0x1004``."""
 
     filename: str
     sample_rate: int
@@ -61,6 +61,7 @@ class AudioFileWriteSpec:
     file_id8: bytes
     smpte_umid32: bytes
     filetime_u64: int
+    bwf_time_reference: int = 0
 
 
 @dataclass(frozen=True)
@@ -77,6 +78,7 @@ class ClipWriteSpec:
     sync_point_samples: int = 0
     orig_timestamp: int = 0
     user_timestamp: int = 0
+    is_virtual: bool = False
 
 
 def _split_session_dir_parts(session_dir: Path) -> tuple[str, list[str]]:
@@ -120,14 +122,26 @@ def _parse_103a_entries(c103a_raw: bytes) -> list[PtxDirTreeEntry]:
     return entries
 
 
+def _audio_file_tag4(filename: str) -> bytes:
+    ext = Path(filename).suffix.lower()
+    return b"FFIA" if ext in (".aif", ".aiff", ".aifc") else b"EVAW"
+
+
+def _audio_file_format_code(filename: str) -> int:
+    ext = Path(filename).suffix.lower()
+    return 0x04 if ext in (".aif", ".aiff", ".aifc") else 0x03
+
+
 def _append_session_tree_nodes(
     entries: list[PtxDirTreeEntry],
     staged_files: Sequence[AudioFileWriteSpec],
     root_path: str,
     dir_parts: Sequence[str],
     volume_serial_u32: int,
+    *,
+    subdir: str | None = "Audio Files",
 ) -> list[int]:
-    """Append volume, directory chain, ``Audio Files``, and file nodes; return new file node indices."""
+    """Append volume, directory chain, optional ``subdir``, and file nodes; return new file node indices."""
     seen_staged: set[str] = set()
     for sf_item in staged_files:
         low_fn = sf_item.filename.lower()
@@ -136,14 +150,16 @@ def _append_session_tree_nodes(
         seen_staged.add(low_fn)
 
     vol_tag4 = struct.pack("<I", volume_serial_u32 & 0xFFFF_FFFF)
-    if not entries:
+    if not entries and subdir is not None:
         vol_idx = 1 + len(staged_files)
         session_dir_idx = vol_idx + len(dir_parts)
-        entries.append(PtxDirTreeEntry(kind=1, parent_index=session_dir_idx, name="Audio Files"))
+        entries.append(PtxDirTreeEntry(kind=1, parent_index=session_dir_idx, name=subdir))
         file_indices: list[int] = []
         for sf_item in staged_files:
             file_indices.append(len(entries))
-            entries.append(PtxDirTreeEntry(kind=2, parent_index=0, name=sf_item.filename, tag4=b"EVAW"))
+            entries.append(
+                PtxDirTreeEntry(kind=2, parent_index=0, name=sf_item.filename, tag4=_audio_file_tag4(sf_item.filename))
+            )
         entries.append(PtxDirTreeEntry(kind=0, parent_index=0xFFFF_FFFF, name=root_path, tag4=vol_tag4))
         for idx, part in enumerate(dir_parts):
             entries.append(PtxDirTreeEntry(kind=1, parent_index=vol_idx + idx, name=part))
@@ -156,7 +172,8 @@ def _append_session_tree_nodes(
     if parent_idx < 0:
         parent_idx = len(entries)
         entries.append(PtxDirTreeEntry(kind=0, parent_index=0xFFFF_FFFF, name=root_path, tag4=vol_tag4))
-    for part in (*dir_parts, "Audio Files"):
+    chain = (*dir_parts, subdir) if subdir is not None else tuple(dir_parts)
+    for part in chain:
         found = next(
             (i for i, e in enumerate(entries) if e.kind == 1 and e.parent_index == parent_idx and e.name.lower() == part.lower()),
             -1,
@@ -175,7 +192,9 @@ def _append_session_tree_nodes(
             raise PtxValidationError(f"Duplicate audio filename {sf_item.filename!r} under session Audio Files directory")
         existing_files.add(low_fn)
         file_indices.append(len(entries))
-        entries.append(PtxDirTreeEntry(kind=2, parent_index=parent_idx, name=sf_item.filename, tag4=b"EVAW"))
+        entries.append(
+            PtxDirTreeEntry(kind=2, parent_index=parent_idx, name=sf_item.filename, tag4=_audio_file_tag4(sf_item.filename))
+        )
     return file_indices
 
 
@@ -185,6 +204,7 @@ def mutate_1004_audio_files(
     *,
     session_dir: Path,
     volume_serial_u32: int,
+    subdir: str | None = "Audio Files",
 ) -> tuple[bytes, str]:
     """Append staged audio files into ``0x1004`` while preserving any pre-existing template audio files."""
     if len(c1004_raw) < 13:
@@ -203,13 +223,16 @@ def mutate_1004_audio_files(
     )
 
     entries = _parse_103a_entries(old_103a_raw)
-    new_node_indices = _append_session_tree_nodes(entries, staged_files, root_path, dir_parts, volume_serial_u32)
+    new_node_indices = _append_session_tree_nodes(
+        entries, staged_files, root_path, dir_parts, volume_serial_u32, subdir=subdir,
+    )
     new_103a = serialize_directory_tree_103a(entries, version=old_103a_ver)
     new_1003_list = [
         build_audio_file_entry_1003(
             item.sample_rate, item.channels, item.bit_depth, item.length_samples,
             file_id8=item.file_id8, smpte_umid32=item.smpte_umid32,
             filetime_u64=item.filetime_u64, tree_node_index=node_idx,
+            format_code=_audio_file_format_code(item.filename),
         )
         for item, node_idx in zip(staged_files, new_node_indices)
     ]
@@ -263,6 +286,7 @@ def mutate_262a_clips(c262a_raw: bytes, new_clips: Sequence[ClipWriteSpec]) -> b
             clip_guid16=c.clip_guid16, pt_uuid16=c.pt_uuid16,
             start_sample=c.start_sample, sync_point_samples=c.sync_point_samples,
             orig_timestamp=c.orig_timestamp, user_timestamp=c.user_timestamp,
+            is_virtual=c.is_virtual,
         )
         for c in new_clips
     ]

@@ -16,18 +16,24 @@ from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 import json
 import math
+import os
 from pathlib import Path
+import shutil
+import tempfile
 from typing import Any, Literal
 import uuid
 
 from ._document import PtxBuffer
 from .aax_catalog import AaxPluginCatalog, AaxPluginVariant
-from .codec import atomic_write_bytes, is_unsafe_local_path, read_file_bounded
+from .bwf_media import read_bwf_metadata
+from .codec import atomic_write_bytes, is_safe_basename, is_unsafe_local_path, read_file_bounded
+from .diagnostics import relink_check, verify_directory_0002
 from .editor import BusHandle
 from .models import (
     FPS_CODE_MAP,
     PtxBusRequest,
     PtxClipLoop,
+    PtxCorruptFileError,
     PtxGroupAttributes,
     PtxInsertRequest,
     PtxKeySignature,
@@ -115,6 +121,18 @@ def _probe_disk_audio_spec(
             bit_depth=default_bd, length_samples=max(1, default_sr),
             file_id8=uuid.uuid4().bytes[:8], smpte_umid32=b"\x00" * 32, filetime_u64=0,
         )
+    bwf = read_bwf_metadata(path) if path.suffix.lower() in (".wav", ".bwf") else None
+    if bwf is not None:
+        sr, ch, bd, frames = bwf.sample_rate, bwf.channels, bwf.bit_depth, bwf.length_samples
+        file_id8 = bwf.file_id8 if len(bwf.file_id8) == 8 else uuid.uuid4().bytes[:8]
+        umid32 = bwf.smpte_umid32 if len(bwf.smpte_umid32) == 32 else (b"\x00" * 32)
+        filetime = bwf.minf_filetime if bwf.minf_filetime > 0 else (int(path.stat().st_mtime) + 11_644_473_600) * 10_000_000
+        return AudioFileWriteSpec(
+            filename=path.name, sample_rate=sr, channels=ch, bit_depth=bd,
+            length_samples=max(1, frames), file_id8=file_id8,
+            smpte_umid32=umid32, filetime_u64=filetime,
+            bwf_time_reference=bwf.bwf_time_reference,
+        )
     try:
         hdr = probe_audio_header(path)
     except OSError as exc:
@@ -130,6 +148,29 @@ def _probe_disk_audio_spec(
         length_samples=max(1, frames), file_id8=uuid.uuid4().bytes[:8],
         smpte_umid32=b"\x00" * 32, filetime_u64=filetime,
     )
+
+
+def _validate_and_order_track_clips(track_name: str, clips: Sequence[OfflineClipSpec]) -> tuple[OfflineClipSpec, ...]:
+    """Sort track placements chronologically and reject conflicting overlap-priority ordering."""
+    if len(clips) <= 1:
+        return tuple(clips)
+    for idx, earlier in enumerate(clips):
+        e_start = earlier.timeline_start_sample
+        e_end = e_start + earlier.length_samples
+        for later in clips[idx + 1 :]:
+            l_start = later.timeline_start_sample
+            l_end = l_start + later.length_samples
+            if l_start == e_start:
+                raise PtxValidationError(
+                    f"Track {track_name!r}: conflicting clips share identical start_sample {e_start}"
+                )
+            if l_start < e_start and l_end > e_start:
+                raise PtxValidationError(
+                    f"Track {track_name!r}: clip {later.clip_base_name!r} [{l_start}, {l_end}) "
+                    f"overlaps earlier-declared clip {earlier.clip_base_name!r} [{e_start}, {e_end}) "
+                    "in reverse chronological order; add overlapping clips in chronological start order"
+                )
+    return tuple(sorted(clips, key=lambda c: c.timeline_start_sample))
 
 
 @dataclass(frozen=True, slots=True)
@@ -317,24 +358,28 @@ class TrackBuilder:
         sync_point: TimeSpec = 0,
         color: ColorSpec | None = None,
         allow_missing: bool = False,
+        spot_to_bwf: bool = False,
     ) -> TrackBuilder:
         """Place an audio clip on this Audio track (fails fast if file path is missing unless ``allow_missing=True``)."""
         if self._t.track_type != "Audio":
             raise PtxValidationError(f"add_clip() requires an Audio track, got {self._t.track_type}")
+        src_path = None if isinstance(source, AudioFileWriteSpec) else Path(source)
         af_spec = source if isinstance(source, AudioFileWriteSpec) else _probe_disk_audio_spec(
             Path(source), default_sr=self._builder.sample_rate, default_bd=self._builder.bit_depth,
             default_ch=self._t.channels, allow_missing=allow_missing,
         )
-        af_idx = self._builder._register_audio_file(af_spec)
-        start_smp = self._builder._to_samples(at)
+        af_idx = self._builder._register_audio_file(af_spec, source_path=src_path)
+        start_smp = af_spec.bwf_time_reference if spot_to_bwf else self._builder._to_samples(at)
         src_smp = self._builder._to_samples(source_offset, is_duration=True)
         len_smp = self._builder._to_samples(length, is_duration=True) if length is not None else max(1, af_spec.length_samples - src_smp)
         base_nm = clip_name or Path(af_spec.filename).stem
+        bwf_ts = af_spec.bwf_time_reference + src_smp if af_spec.bwf_time_reference > 0 else 0
         self._t.clips.append(
             OfflineClipSpec(
                 audio_file_index=af_idx, clip_base_name=base_nm, length_samples=len_smp,
                 timeline_start_sample=start_smp, source_start_sample=src_smp,
                 sync_point_samples=self._builder._to_samples(sync_point, is_duration=True),
+                orig_timestamp=bwf_ts, user_timestamp=bwf_ts,
                 is_muted=muted, color_index=parse_color_index(color) if color is not None else 0xFFFE,
             )
         )
@@ -659,6 +704,7 @@ class PtxSessionBuilder:
         self._buses: list[PtxBusRequest] = []
         self._tracks: list[_PlannedTrack] = []
         self._audio_files: list[AudioFileWriteSpec] = []
+        self._audio_source_paths: dict[int, Path] = {}
         self._markers: list[OfflineMarkerRequest] = []
         self._groups: list[OfflineGroupRequest] = []
 
@@ -693,7 +739,8 @@ class PtxSessionBuilder:
         return parse_time_to_samples(
             spec, sample_rate=self.sample_rate, tempo_bpm=self.tempo_events[0].bpm,
             meter=(m0.numerator, m0.denominator), timeline=self._active_timeline(),
-            fps=self._fps_rate(), start_seconds=self._start_seconds(), is_duration=is_duration,
+            fps=self._fps_rate(), fps_code=self.fps_code,
+            start_seconds=self._start_seconds(), is_duration=is_duration,
         )
 
     def _to_ticks(self, spec: TimeSpec, *, is_duration: bool = False) -> int:
@@ -701,7 +748,8 @@ class PtxSessionBuilder:
         return parse_time_to_ticks(
             spec, sample_rate=self.sample_rate, tempo_bpm=self.tempo_events[0].bpm,
             meter=(m0.numerator, m0.denominator), timeline=self._active_timeline(),
-            fps=self._fps_rate(), start_seconds=self._start_seconds(), is_duration=is_duration,
+            fps=self._fps_rate(), fps_code=self.fps_code,
+            start_seconds=self._start_seconds(), is_duration=is_duration,
         )
 
     def set_tempo(self, tempo: float | Sequence[PtxTempoEvent | tuple[TimeSpec, float]]) -> PtxSessionBuilder:
@@ -742,7 +790,7 @@ class PtxSessionBuilder:
         self.meter_events = build_sequential_meter_events(events)
         return self
 
-    def _register_audio_file(self, spec: AudioFileWriteSpec) -> int:
+    def _register_audio_file(self, spec: AudioFileWriteSpec, *, source_path: Path | None = None) -> int:
         key = spec.filename.lower()
         for idx, existing in enumerate(self._audio_files):
             if existing.filename.lower() == key:
@@ -755,9 +803,13 @@ class PtxSessionBuilder:
                     raise PtxValidationError(
                         f"Conflicting audio file metadata for duplicate filename {spec.filename!r}"
                     )
+                if source_path is not None and idx not in self._audio_source_paths:
+                    self._audio_source_paths[idx] = source_path
                 return idx
         idx = len(self._audio_files)
         self._audio_files.append(spec)
+        if source_path is not None:
+            self._audio_source_paths[idx] = source_path
         return idx
 
     def add_bus(self, name: str, *, format: str = "Stereo", create_subpaths: bool = True) -> BusHandle:
@@ -1142,7 +1194,7 @@ class PtxSessionBuilder:
             return self.main_out
         return tr.output_bus
 
-    def _build_write_request(self) -> OfflinePtxWriteRequest:
+    def _build_write_request(self, *, session_dir: Path | None = None) -> OfflinePtxWriteRequest:
         audio_reqs: list[OfflineAudioTrackRequest] = []
         extra_reqs: list[OfflineNonAudioTrackRequest] = []
         volumes: dict[str, float] = {}
@@ -1150,11 +1202,12 @@ class PtxSessionBuilder:
         fades: list[OfflineFadeRequest] = []
         for tr in self._tracks:
             if tr.track_type == "Audio":
+                ordered_clips = _validate_and_order_track_clips(tr.name, tr.clips)
                 audio_reqs.append(
                     OfflineAudioTrackRequest(
                         track_name=tr.name, track_format=tr.track_format, parent_folder_name=tr.folder_name,
                         output_bus_name=self._resolve_output_bus(tr, has_audio_out=True), color_index=tr.color_index,
-                        clips=tuple(tr.clips),
+                        clips=ordered_clips,
                     )
                 )
             else:
@@ -1188,6 +1241,7 @@ class PtxSessionBuilder:
             fades=tuple(fades), markers=tuple(self._markers), group_requests=tuple(self._groups),
             deselect_all_tracks=self.deselect_all_tracks,
             track_order=tuple(tr.name for tr in self._tracks),
+            session_dir=session_dir if session_dir is not None else Path("."),
         )
 
     def _apply_builder_post_patches_on_buffer(self, ptx_buf: PtxBuffer) -> PtxBuffer:
@@ -1228,8 +1282,7 @@ class PtxSessionBuilder:
         out_buf, _summary = pb.build_buffer(validate=True)
         return out_buf
 
-    def to_bytes(self) -> bytes:
-        """Synthesize and return the complete validated encrypted ``.ptx`` bytes in a single buffer pass."""
+    def _build_bytes(self, *, session_dir: Path | None = None) -> bytes:
         plain, delta, k0 = create_blank_ptx_decrypted(
             sample_rate=self.sample_rate, bit_depth=self.bit_depth, audio_format=self.audio_format,
             is_interleaved=self.is_interleaved, fps_code=self.fps_code, start_timecode=self.start_timecode,
@@ -1237,12 +1290,79 @@ class PtxSessionBuilder:
             key_signatures=self.key_signatures, pull_code=self.pull_code, main_out_name=self.main_out,
             buses=self._buses, io_preset=self.io_preset, loop_playback=self.loop_playback, record_mode=self.record_mode,
         )
-        mid_buf, _res = build_offline_ptx_buffer(PtxBuffer(plain, delta, k0), self._build_write_request())
+        mid_buf, _res = build_offline_ptx_buffer(
+            PtxBuffer(plain, delta, k0), self._build_write_request(session_dir=session_dir),
+        )
         final_buf = self._apply_builder_post_patches_on_buffer(mid_buf)
         return final_buf.to_encrypted()
+
+    def to_bytes(self) -> bytes:
+        """Synthesize and return the complete validated encrypted ``.ptx`` bytes in a single buffer pass."""
+        return self._build_bytes()
 
     def save(self, output_path: str | Path) -> Path:
         """Synthesize and atomically write a ``.ptx`` session or ``.ptxt`` template to *output_path*."""
         dst = Path(output_path)
-        atomic_write_bytes(dst, self.to_bytes())
+        atomic_write_bytes(dst, self._build_bytes(session_dir=dst.parent))
         return dst
+
+    def save_bundle(
+        self,
+        output_dir: str | Path,
+        *,
+        session_name: str | None = None,
+        copy_audio: bool = True,
+    ) -> dict[str, Any]:
+        """Atomically build and verify a self-contained Pro Tools session bundle directory."""
+        raw_out = Path(output_dir)
+        if is_unsafe_local_path(raw_out):
+            raise PtxValidationError(f"Refusing unsafe or network bundle path: {raw_out}")
+        out_dir = raw_out.resolve(strict=False)
+        if out_dir.exists():
+            raise FileExistsError(f"Session bundle destination already exists: {out_dir}")
+        stem_raw = (session_name if session_name is not None else out_dir.name).strip()
+        if stem_raw.lower().endswith(".ptx"):
+            stem_raw = stem_raw[:-4]
+        if not stem_raw or not is_safe_basename(f"{stem_raw}.ptx"):
+            raise PtxValidationError(f"Invalid bundle session_name: {session_name!r}")
+
+        out_dir.parent.mkdir(parents=True, exist_ok=True)
+        tmp_dir = Path(tempfile.mkdtemp(prefix=f".{out_dir.name}.tmp.", dir=str(out_dir.parent)))
+        try:
+            audio_dir = tmp_dir / "Audio Files"
+            audio_dir.mkdir(parents=True, exist_ok=True)
+            copied: list[str] = []
+            if copy_audio:
+                for idx, af in enumerate(self._audio_files):
+                    src_p = self._audio_source_paths.get(idx)
+                    if src_p is None or not src_p.is_file():
+                        raise PtxValidationError(
+                            f"Audio file {af.filename!r} has no readable source path on disk for copy_audio=True"
+                        )
+                    if not is_safe_basename(af.filename):
+                        raise PtxValidationError(f"Unsafe audio filename for bundle copy: {af.filename!r}")
+                    shutil.copy2(src_p, audio_dir / af.filename)
+                    copied.append(af.filename)
+            ptx_bytes = self._build_bytes(session_dir=out_dir)
+            dir_check = verify_directory_0002(ptx_bytes)
+            if not dir_check.is_valid or not dir_check.is_exact:
+                raise PtxCorruptFileError(f"Staged bundle 0x0002 directory failed verification: {dir_check.differences}")
+            staged_ptx = tmp_dir / f"{stem_raw}.ptx"
+            atomic_write_bytes(staged_ptx, ptx_bytes)
+            extra_dirs = () if copy_audio else tuple({p.parent for p in self._audio_source_paths.values()})
+            relink_rep = relink_check(staged_ptx, search_dir=tmp_dir, search_dirs=extra_dirs)
+            if not relink_rep.ok:
+                details = "; ".join(f"{i.filename}: {i.detail}" for i in relink_rep.issues)
+                raise PtxValidationError(f"Staged bundle failed relink_check: {details}")
+            os.replace(tmp_dir, out_dir)
+        except Exception:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            raise
+        return {
+            "bundle_dir": out_dir,
+            "ptx_path": out_dir / f"{stem_raw}.ptx",
+            "audio_dir": out_dir / "Audio Files",
+            "copied_audio_files": copied,
+            "directory_0002_exact": dir_check.is_exact,
+            "relink_ok": relink_rep.ok,
+        }

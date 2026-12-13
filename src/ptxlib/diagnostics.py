@@ -28,9 +28,11 @@ from .models import (
     PtxDirectoryCheckResult,
     PtxRelinkIssue,
     PtxRelinkReport,
+    PtxRelinkWriteStatus as PtxRelinkWriteStatus,
     PtxSessionDiff,
 )
 from .parser import PtxSession
+from .patch_media import get_relink_write_status as get_relink_write_status
 from .wav_probe import probe_audio_header, probe_wav_header
 from .writer_index import build_index_0002_from_scratch
 from .writer_primitives import parse_index_0002, replace_index_0002_chunk, serialize_index_0002

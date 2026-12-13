@@ -295,10 +295,31 @@ def patch_clip_attributes(
     )
 
 
+def _mark_1050_fade_linked(w1050: bytes) -> bytes:
+    p4f = find_zchunk_offset(w1050, 0x104F, 9)
+    if p4f < 0 or p4f + 7 > len(w1050):
+        return w1050
+    fsz = struct.unpack_from("<I", w1050, p4f + 3)[0]
+    f_end = p4f + 7 + fsz
+    if f_end > len(w1050) or fsz < 37:
+        return w1050
+    tlock_off = 39
+    if fsz >= 31 and w1050[p4f + 29] == 0x5A:
+        loop_sz = struct.unpack_from("<I", w1050, p4f + 32)[0]
+        if loop_sz >= 2 and 29 + 7 + loop_sz + 13 < 7 + fsz:
+            tlock_off = 29 + 7 + loop_sz + 10
+    link_off = p4f + tlock_off + 3
+    if link_off >= f_end:
+        return w1050
+    buf = bytearray(w1050)
+    buf[link_off] = 1
+    return bytes(buf)
+
+
 def _insert_fades_into_lane_1052(
-    lane_raw: bytes, fade_placements: Sequence[tuple[int, int]]
+    lane_raw: bytes, fade_placements: Sequence[tuple[int, int, bool]]
 ) -> bytes:
-    """Insert one or more ``(fade_index, start_sample)`` placements into a ``0x1052`` lane sorted by time."""
+    """Insert one or more ``(fade_index, start_sample, is_crossfade)`` placements into a ``0x1052`` lane sorted by time."""
     if not fade_placements:
         return lane_raw
     ver = struct.unpack_from("<H", lane_raw, 1)[0]
@@ -309,13 +330,24 @@ def _insert_fades_into_lane_1052(
     old_cnt = struct.unpack_from("<I", lane_raw, cnt_off)[0]
     old_items, after = walk_sequential_zchunks(lane_raw, cnt_off + 4, old_cnt, expected_tag=0x1050)
     tail = lane_raw[after:]
+    xfade_anchors = {smp for _fidx, smp, is_xf in fade_placements if is_xf}
+    updated_old: list[bytes] = []
+    for item in old_items:
+        p4f = find_zchunk_offset(item, 0x104F, 9)
+        if xfade_anchors and p4f >= 0 and p4f + 24 <= len(item):
+            smp = struct.unpack_from("<Q", item, p4f + 16)[0] & TICK_MASK_56
+            f_end = p4f + 7 + struct.unpack_from("<I", item, p4f + 3)[0]
+            is_fade_ev = f_end < len(item) and item[f_end] == 1
+            if not is_fade_ev and smp in xfade_anchors:
+                item = _mark_1050_fade_linked(item)
+        updated_old.append(item)
     added = [
         build_zchunk(
             0x1050,
-            serialize_placement_104f(fidx, smp, flags=1, color_index=0xFFFE) + b"\x01\x01\x01",
+            serialize_placement_104f(fidx, smp, flags=1, color_index=0xFFFE, is_fade_linked=is_xf) + b"\x01\x01\x01",
             version=3,
         )
-        for fidx, smp in fade_placements
+        for fidx, smp, is_xf in fade_placements
     ]
 
     def _ev_key(w1050: bytes) -> tuple[int, int]:
@@ -327,7 +359,7 @@ def _insert_fades_into_lane_1052(
             return smp, is_f
         return 0, 1
 
-    new_items = sorted([*old_items, *added], key=_ev_key)
+    new_items = sorted([*updated_old, *added], key=_ev_key)
     body = lane_raw[9:cnt_off] + struct.pack("<I", len(new_items)) + b"".join(new_items) + tail
     return build_zchunk(0x1052, body, version=ver)
 
@@ -354,7 +386,7 @@ def patch_add_fades_on_buffer(
 
     next_idx = len(old_fades)
     new_fade_chunks: list[bytes] = []
-    lane_adds: dict[int, list[tuple[int, int]]] = {}
+    lane_adds: dict[int, list[tuple[int, int, bool]]] = {}
     lane_cache: dict[str, tuple[Any, set[int]]] = {}
     results: list[dict[str, Any]] = []
     for req in fades:
@@ -370,8 +402,9 @@ def patch_add_fades_on_buffer(
         ))
         f_idx = next_idx
         next_idx += 1
+        is_xf = req.fade_type.strip().lower() == "crossfade"
         for lane_i in target_lanes:
-            lane_adds.setdefault(lane_i, []).append((f_idx, req.start_sample))
+            lane_adds.setdefault(lane_i, []).append((f_idx, req.start_sample, is_xf))
         results.append({
             "action": "add_fade", "track_name": trk.name, "fade_type": req.fade_type,
             "fade_index": f_idx, "start_sample": req.start_sample, "total_samples": req.total_samples,

@@ -14,7 +14,7 @@ MAX_INTERNAL_FUNCTION_PARAMS = 9
 
 LAYER_RANK: dict[str, int] = {
     "_version": 0, "models": 0,
-    "wav_probe": 1, "codec": 1, "units": 1, "writer_primitives": 1, "stock_plugins": 1,
+    "wav_probe": 1, "bwf_media": 1, "codec": 1, "units": 1, "writer_primitives": 1, "stock_plugins": 1,
     "trim_codecs": 1, "plugin_trim_reader": 1, "aax_catalog": 1, "tfx_presets": 1,
     "plugin_controls": 1, "_graph_html_template": 1,
     "timeline": 2, "arrangement": 2, "queries": 2, "graph_export": 2, "graph_html": 2,
@@ -24,7 +24,7 @@ LAYER_RANK: dict[str, int] = {
     "writer_media_mutations": 2, "writer_track_mutations": 2,
     "_document": 3, "lowlevel": 3, "plugin_trim": 3, "patcher": 3, "patch_tracks": 3,
     "patch_clips": 3, "patch_clip_ops": 3, "patch_session": 3, "patch_routing": 3,
-    "patch_timing": 3, "patch_automation": 3, "patch_midi": 3, "patch_inserts": 3,
+    "patch_timing": 3, "patch_automation": 3, "patch_midi": 3, "patch_inserts": 3, "patch_media": 3,
     "patch_builder": 4, "writer": 4, "editor": 4, "builder": 4, "diagnostics": 4,
     "session": 5, "cli": 5, "__init__": 5,
 }

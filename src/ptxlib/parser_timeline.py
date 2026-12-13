@@ -51,6 +51,7 @@ from .models import (
     PtxFadePlacement,
     PtxKeySignature,
     PtxMarker,
+    PtxMarkerRuler,
     PtxMeterEvent,
     PtxMidiChunk,
     PtxMidiClip,
@@ -345,20 +346,55 @@ def parse_meter_2029(raw: bytes) -> list[PtxMeterEvent]:
     return meters
 
 
+def parse_marker_rulers_2519(c2519_raw: bytes) -> list[PtxMarkerRuler]:
+    """Decode Marker Ruler descriptors from ``0x2519`` -> ``0x251B`` -> ``0x251C``."""
+    s251b = find_subchunks(c2519_raw, 0x251B)
+    if not s251b:
+        return []
+    b251b = s251b[0]
+    if len(b251b) < 13:
+        return []
+    rulers: list[PtxMarkerRuler] = []
+    seen_ids: set[int] = set()
+    for s251c in find_subchunks(b251b, 0x251C, start=13):
+        body = s251c[9:]
+        if len(body) < 11:
+            continue
+        rid = struct.unpack_from("<H", body, 0)[0]
+        nlen = struct.unpack_from("<I", body, 2)[0]
+        if len(body) != 11 + nlen:
+            continue
+        populated = body[6 + nlen]
+        rep_id = struct.unpack_from("<I", body, 7 + nlen)[0]
+        if populated not in (0, 1) or rep_id != rid or rid in seen_ids:
+            continue
+        try:
+            rname = body[6 : 6 + nlen].decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        if "\x00" in rname:
+            continue
+        seen_ids.add(rid)
+        rulers.append(PtxMarkerRuler(ruler_id=rid, name=rname, is_populated=bool(populated)))
+    return rulers
+
+
 def parse_markers_2030(
     chunks: list[PtxChunk],
     sample_rate: int,
     *,
     tracks: list[PtxTrack] | None = None,
+    marker_rulers: list[PtxMarkerRuler] | None = None,
 ) -> list[PtxMarker]:
     """Decode Memory Locations / Markers from ``0x2030`` -> ``0x2077`` chunks."""
+    ruler_names = {r.ruler_id: r.name for r in (marker_rulers or ())}
     markers: list[PtxMarker] = []
     seen: set[tuple[int, str, int, int]] = set()
     for ch in chunks:
         targets = [ch.raw] if ch.tag == 0x2030 else find_subchunks(ch.raw, 0x2030)
         for m_raw in targets:
             for sub in find_subchunks(m_raw, 0x2077):
-                marker = _decode_marker_2077(sub, sample_rate, tracks=tracks)
+                marker = _decode_marker_2077(sub, sample_rate, tracks=tracks, ruler_names=ruler_names)
                 if marker is None:
                     continue
                 key = (marker.number, marker.name, marker.start_sample, marker.end_sample)
@@ -372,11 +408,12 @@ def parse_markers_2030(
 def _decode_marker_extras(
     sub: bytes,
     off: int,
-) -> tuple[str, int | None, tuple[int, int, int] | None, int | None]:
+) -> tuple[str, int | None, tuple[int, int, int] | None, int | None, int]:
     comments = ""
     color_idx: int | None = None
     color_rgb: tuple[int, int, int] | None = None
     track_idx: int | None = None
+    ruler_id = 0
     s2506 = find_subchunks(sub, 0x2506)
     if s2506:
         first_p = sub.find(s2506[0], off + 16)
@@ -395,7 +432,15 @@ def _decode_marker_extras(
         b4826 = s4826[0]
         if len(b4826) >= 16 and b4826[9] == 1:
             color_rgb = (b4826[11], b4826[13], b4826[15])
-    return comments, color_idx, color_rgb, track_idx
+    s4827 = find_subchunks(sub, 0x4827)
+    if s4827:
+        p4827 = sub.rfind(s4827[-1])
+        after_4827 = p4827 + len(s4827[-1])
+        if after_4827 + 8 == len(sub):
+            loc_type, raw_rid = struct.unpack_from("<II", sub, after_4827)
+            if loc_type == 0:
+                ruler_id = raw_rid
+    return comments, color_idx, color_rgb, track_idx, ruler_id
 
 
 def _decode_marker_2077(
@@ -403,6 +448,7 @@ def _decode_marker_2077(
     sample_rate: int,
     *,
     tracks: list[PtxTrack] | None = None,
+    ruler_names: dict[int, str] | None = None,
 ) -> PtxMarker | None:
     if len(sub) < 35:
         return None
@@ -417,9 +463,10 @@ def _decode_marker_2077(
     is_tick = (raw_start >> 56) == 0x40
     start_pos = (raw_start & TICK_MASK_56) if is_tick else raw_start
     end_pos = (raw_end & TICK_MASK_56) if (raw_end >> 56) == 0x40 else raw_end
-    comments, color_idx, color_rgb, track_idx = _decode_marker_extras(sub, off)
+    comments, color_idx, color_rgb, track_idx, ruler_id = _decode_marker_extras(sub, off)
     track_name = tracks[track_idx].name if (track_idx is not None and tracks and track_idx < len(tracks)) else ""
     location = "Track" if track_idx is not None else "MainRuler"
+    rname = "" if track_idx is not None else (ruler_names.get(ruler_id, "") if ruler_names else "")
     start_sec = round(start_pos / sample_rate, 4) if (sample_rate > 0 and not is_tick) else None
     end_sec = round(end_pos / sample_rate, 4) if (sample_rate > 0 and end_pos > 0 and not is_tick) else None
     return PtxMarker(
@@ -427,6 +474,8 @@ def _decode_marker_2077(
         time_properties=tprop, reference=ref, comments=comments,
         start_seconds=start_sec, end_seconds=end_sec, color_index=color_idx,
         color_rgb=color_rgb, location=location, track_index=track_idx, track_name=track_name,
+        ruler_id=0 if track_idx is not None else ruler_id,
+        ruler_name=rname,
         zoom_settings=bool(ref_bits & MARKER_GENERAL_PROP_BITS["zoom_settings"]),
         pre_post_roll_times=bool(ref_bits & MARKER_GENERAL_PROP_BITS["pre_post_roll_times"]),
         track_visibility=bool(ref_bits & MARKER_GENERAL_PROP_BITS["track_visibility"]),
@@ -661,6 +710,7 @@ def _decode_clip_2629(
     cname, start_smp, sync_smp, len_smp, orig_ts, user_ts, warp_markers = core
     b28_ver = struct.unpack_from("<H", b28, 1)[0] if len(b28) >= 3 else 0
     _nm, after_name = read_lp_str(b28, 9, max_len=256)
+    is_virtual = bool(b28[after_name] & 0x01) if after_name < len(b28) else False
     clip_id = format_rfc_uuid(b28[-16:]) if (b28_ver >= 5 and len(b28) >= 16) else ""
     cg_idx = _extract_clip_gain_idx(b28, b28_ver, after_name, len(curves))
     b28_pos = sub.find(b28, 9)
@@ -683,14 +733,15 @@ def _decode_clip_2629(
         ara_modification_uuid=ara_uuid,
         clip_gain_chunk_size=cg_size,
         clip_gain_raw_b64=cg_b64,
+        is_virtual=is_virtual,
     )
 
 
 def _extract_clip_gain_idx(b28: bytes, b28_ver: int, after_name: int, curve_count: int) -> int:
     if b28_ver >= 5 and len(b28) >= 31 and after_name <= len(b28) - 22:
         return int(struct.unpack_from("<i", b28, len(b28) - 22)[0])
-    if b28_ver < 5 and len(b28) >= 13 and after_name <= len(b28) - 4:
-        cand = int(struct.unpack_from("<i", b28, len(b28) - 4)[0])
+    if b28_ver == 4 and len(b28) >= 15 and after_name + 5 <= len(b28) - 6 and b28[-2:] == b"\x00\x00":
+        cand = int(struct.unpack_from("<i", b28, len(b28) - 6)[0])
         if 0 <= cand < curve_count:
             return cand
     return -1
@@ -765,8 +816,11 @@ def parse_fades_2630(raw: bytes) -> list[PtxFade]:
         v2, p = _read_uint_le(body, p, n2)
         tcode = body[p]
         ftype = FADE_TYPE_MAP.get(tcode, "unknown")
-        pre = 0 if tcode == 3 else v1
-        total = v1 if tcode == 3 else (v2 if v2 != 0 else v1)
+        if tcode == 3 or (tcode == 1 and n2 == 0):
+            pre, total = 0, v1
+        else:
+            pre = v1
+            total = v2 if v2 != 0 else v1
         fade = PtxFade(index=idx, fade_type=ftype, pre_samples=pre, total_samples=total)
         _decode_fade_shape(body, p + 1, tcode, fade)
         fades.append(fade)

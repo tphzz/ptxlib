@@ -8,7 +8,10 @@ from typing import cast
 
 from ._document import PtxBuffer as _BasePtxBuffer
 from .aax_catalog import AaxPluginCatalog
-from .diagnostics import relink_check as _relink_check
+from .diagnostics import (
+    get_relink_write_status as _get_relink_write_status,
+    relink_check as _relink_check,
+)
 from .editor import PtxSessionEditor as _BasePtxSessionEditor
 from .graph_export import (
     PtxRoutingGraph,
@@ -21,7 +24,7 @@ from .graph_html import (
     RoutingHtmlView,
     export_routing_html as _export_routing_html,
 )
-from .models import PtxRelinkReport
+from .models import PtxRelinkReport, PtxRelinkWriteStatus, TrackRef
 from .parser import PtxSession as _BasePtxSession
 from .patch_builder import PatchSummary, PtxPatchBuilder as _BasePtxPatchBuilder
 from .tfx_presets import AaxPresetLibrary
@@ -56,6 +59,16 @@ class PtxSession(_BasePtxSession):
             search_dirs=search_dirs,
             allow_external_paths=allow_external_paths,
         )
+
+    def relink_write_status(
+        self,
+        track: TrackRef,
+        start_sample: int,
+        *,
+        clip_name: str | None = None,
+    ) -> PtxRelinkWriteStatus:
+        """Run read-only preflight verifying whether the clip placement can be safely relinked."""
+        return _get_relink_write_status(self, track, start_sample, clip_name=clip_name)
 
     def routing_graph(
         self,

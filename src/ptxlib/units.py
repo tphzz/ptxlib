@@ -18,6 +18,7 @@ from typing import Literal, Protocol, TypeGuard
 from .models import (
     AUDIO_PULL_CODE_MAP,
     FPS_CODE_MAP,
+    FPS_EXACT_RATIOS,
     RECORD_MODE_MAP,
     SEND_SLOTS,
     TICKS_PER_QUARTER,
@@ -466,7 +467,25 @@ def _bar_beat_to_ticks(
     return (bar - 1) * bar_ticks + (beat - 1) * beat_ticks + raw_sub_ticks
 
 
-def _timecode_to_seconds(tc: str, fps: float, *, start_seconds: float = 0.0) -> float:
+def _round_rational_half_up(numerator: int, denominator: int) -> int:
+    if denominator <= 0:
+        raise PtxValidationError(f"Denominator must be > 0, got {denominator!r}")
+    if numerator >= 0:
+        return (2 * numerator + denominator) // (2 * denominator)
+    return -((2 * (-numerator) + denominator) // (2 * denominator))
+
+
+def _drop_frame_count(nominal_fps: int, is_drop: bool) -> int:
+    return 2 * (nominal_fps // 30) if (is_drop and nominal_fps >= 30 and nominal_fps % 30 == 0) else 0
+
+
+def _parse_tc_parts(
+    tc: str,
+    nominal_fps: int,
+    *,
+    is_drop: bool,
+    is_duration: bool = False,
+) -> tuple[int, int, int, int, str]:
     m = _TIMECODE_RE.match(tc)
     if not m:
         raise PtxValidationError(f"Invalid SMPTE timecode: {tc!r}")
@@ -475,18 +494,104 @@ def _timecode_to_seconds(tc: str, fps: float, *, start_seconds: float = 0.0) -> 
     ss = _safe_parse_int(m.group(3), "Timecode seconds", max_digits=2)
     sep = m.group(4)
     ff = _safe_parse_int(m.group(5), "Timecode frames", max_digits=3)
+    if not (0 <= hh and 0 <= mm < 60 and 0 <= ss < 60 and 0 <= ff < nominal_fps):
+        raise PtxValidationError(f"SMPTE timecode component out of range for {nominal_fps} fps: {tc!r}")
+    drop_cnt = _drop_frame_count(nominal_fps, is_drop)
+    if drop_cnt > 0 and not is_duration and (mm % 10 != 0) and ss == 0 and ff < drop_cnt:
+        raise PtxValidationError(f"SMPTE drop-frame timecode falls on a dropped frame label: {tc!r}")
+    return hh, mm, ss, ff, sep
+
+
+def _tc_parts_to_frames(
+    hh: int,
+    mm: int,
+    ss: int,
+    ff: int,
+    nominal_fps: int,
+    *,
+    is_drop: bool,
+    is_duration: bool = False,
+) -> int:
+    nominal_frames = ((hh * 60 + mm) * 60 + ss) * nominal_fps + ff
+    if not is_drop or is_duration:
+        return nominal_frames
+    drop_cnt = _drop_frame_count(nominal_fps, True)
+    total_min = hh * 60 + mm
+    return nominal_frames - drop_cnt * (total_min - total_min // 10)
+
+
+def samples_to_timecode_exact(
+    samples: int,
+    sample_rate: int,
+    fps_code: int,
+    *,
+    start_frames: int = 0,
+    separator: str | None = None,
+) -> str:
+    """Convert audio *samples* to a SMPTE timecode using exact integer rational arithmetic."""
+    if isinstance(samples, bool) or not isinstance(samples, int) or samples < 0:
+        raise PtxValidationError(f"samples must be a non-negative int, got {samples!r}")
+    if isinstance(sample_rate, bool) or not isinstance(sample_rate, int) or sample_rate <= 0:
+        raise PtxValidationError(f"sample_rate must be a positive int, got {sample_rate!r}")
+    ratio = FPS_EXACT_RATIOS.get(fps_code)
+    if ratio is None:
+        raise PtxValidationError(f"Unsupported 0x204D fps_code: {fps_code!r}")
+    fps_num, fps_den, nominal_fps, is_drop = ratio
+    frames = start_frames + _round_rational_half_up(samples * fps_num, fps_den * sample_rate)
+    if frames < 0:
+        raise PtxValidationError(f"Computed timecode frame count is negative ({frames})")
+    if is_drop:
+        drop_cnt = _drop_frame_count(nominal_fps, True)
+        ten_min = 600 * nominal_fps - 9 * drop_cnt
+        one_min = 60 * nominal_fps - drop_cnt
+        decades, rem = divmod(frames, ten_min)
+        frames += 9 * drop_cnt * decades
+        if rem >= drop_cnt:
+            frames += drop_cnt * ((rem - drop_cnt) // one_min)
+    ff = frames % nominal_fps
+    ss = (frames // nominal_fps) % 60
+    mm = (frames // (60 * nominal_fps)) % 60
+    hh = frames // (3600 * nominal_fps)
+    sep = separator if separator is not None else (";" if is_drop else ":")
+    return f"{hh:02d}:{mm:02d}:{ss:02d}{sep}{ff:02d}"
+
+
+def timecode_to_samples_exact(
+    tc: str,
+    sample_rate: int,
+    fps_code: int,
+    *,
+    start_frames: int = 0,
+    is_duration: bool = False,
+) -> int:
+    """Convert a SMPTE timecode (or duration) to audio samples using exact rational arithmetic."""
+    if isinstance(sample_rate, bool) or not isinstance(sample_rate, int) or sample_rate <= 0:
+        raise PtxValidationError(f"sample_rate must be a positive int, got {sample_rate!r}")
+    ratio = FPS_EXACT_RATIOS.get(fps_code)
+    if ratio is None:
+        raise PtxValidationError(f"Unsupported 0x204D fps_code: {fps_code!r}")
+    fps_num, fps_den, nominal_fps, is_drop = ratio
+    hh, mm, ss, ff, _sep = _parse_tc_parts(tc, nominal_fps, is_drop=is_drop, is_duration=is_duration)
+    total_frames = _tc_parts_to_frames(hh, mm, ss, ff, nominal_fps, is_drop=is_drop, is_duration=is_duration)
+    rel_frames = total_frames if is_duration else max(0, total_frames - start_frames)
+    return _round_rational_half_up(rel_frames * fps_den * sample_rate, fps_num)
+
+
+def _timecode_to_seconds(
+    tc: str,
+    fps: float,
+    *,
+    start_seconds: float = 0.0,
+    is_duration: bool = False,
+) -> float:
     nominal = max(1, int(round(fps)))
-    if not (0 <= mm < 60 and 0 <= ss < 60 and 0 <= ff < nominal):
-        raise PtxValidationError(f"SMPTE timecode component out of range for {nominal} fps: {tc!r}")
-    if sep == ";" and nominal in (30, 60, 120):
-        scale = max(1, nominal // 30)
-        total_min = hh * 60 + mm
-        dropped = 2 * scale * (total_min - total_min // 10)
-        total_frames = (hh * 3600 + mm * 60 + ss) * nominal + ff - dropped
-        total_sec = total_frames / fps
-    else:
-        total_sec = ((hh * 3600 + mm * 60 + ss) * nominal + ff) / fps
-    return max(0.0, total_sec - start_seconds)
+    m = _TIMECODE_RE.match(tc)
+    if not m:
+        raise PtxValidationError(f"Invalid SMPTE timecode: {tc!r}")
+    is_drop = m.group(4) == ";" and nominal in (30, 60, 120)
+    hh, mm, ss, ff, _sep = _parse_tc_parts(tc, nominal, is_drop=is_drop, is_duration=is_duration)
+    total_frames = _tc_parts_to_frames(hh, mm, ss, ff, nominal, is_drop=is_drop, is_duration=is_duration)
+    return max(0.0, (total_frames / fps) - start_seconds)
 
 
 def _is_ptx_bar_beat(spec: object) -> TypeGuard[BarBeatLike]:
@@ -498,6 +603,28 @@ def _is_ptx_bar_beat(spec: object) -> TypeGuard[BarBeatLike]:
     )
 
 
+def _resolve_tc_to_samples(
+    tc: str,
+    sample_rate: int,
+    fps: float,
+    *,
+    fps_code: int | None = None,
+    start_seconds: float = 0.0,
+    start_frames: int | None = None,
+    is_duration: bool = False,
+) -> int:
+    if fps_code is not None and fps_code in FPS_EXACT_RATIOS and isinstance(sample_rate, int) and not isinstance(sample_rate, bool):
+        if start_frames is not None or start_seconds == 0.0 or is_duration:
+            return timecode_to_samples_exact(
+                tc, sample_rate, fps_code, start_frames=0 if is_duration else (start_frames or 0), is_duration=is_duration,
+            )
+        fps_num, fps_den, _nom, _drop = FPS_EXACT_RATIOS[fps_code]
+        eff_start = _round_rational_half_up(int(round(start_seconds * sample_rate)) * fps_num, fps_den * sample_rate)
+        return timecode_to_samples_exact(tc, sample_rate, fps_code, start_frames=eff_start, is_duration=False)
+    sec = _timecode_to_seconds(tc, fps, start_seconds=0.0 if is_duration else start_seconds, is_duration=is_duration)
+    return _safe_int_round(sec * sample_rate, "Timecode")
+
+
 def parse_time_to_ticks(
     spec: TimeSpec,
     *,
@@ -506,7 +633,9 @@ def parse_time_to_ticks(
     meter: tuple[int, int] = (4, 4),
     timeline: PtxTimeConverter | None = None,
     fps: float = 24.0,
+    fps_code: int | None = None,
     start_seconds: float = 0.0,
+    start_frames: int | None = None,
     is_duration: bool = False,
 ) -> int:
     """Convert any ``TimeSpec`` into Pro Tools session ticks (960,000 ticks/quarter)."""
@@ -537,12 +666,17 @@ def parse_time_to_ticks(
         tk = _require_int_unit(spec.ticks, "PtxBarBeat.ticks")
         return _bar_beat_to_ticks(b, bt, tk, meter_num=meter[0], meter_den=meter[1], timeline=timeline)
     if isinstance(spec, Timecode):
-        sec = _timecode_to_seconds(spec.value, fps, start_seconds=0.0 if is_duration else start_seconds)
+        smp = _resolve_tc_to_samples(
+            spec.value, sample_rate, fps, fps_code=fps_code,
+            start_seconds=start_seconds, start_frames=start_frames, is_duration=is_duration,
+        )
+        sec = smp / float(sample_rate)
         return timeline.seconds_to_ticks(sec) if timeline else _safe_int_round(sec * (tempo_bpm / 60.0) * TICKS_PER_QUARTER, "Timecode")
     if isinstance(spec, str):
         return _parse_time_str_to_ticks(
             spec, sample_rate=sample_rate, tempo_bpm=tempo_bpm, meter=meter,
-            timeline=timeline, fps=fps, start_seconds=start_seconds, is_duration=is_duration,
+            timeline=timeline, fps=fps, fps_code=fps_code,
+            start_seconds=start_seconds, is_duration=is_duration,
         )
     raise PtxValidationError(f"Unsupported TimeSpec: {spec!r}")
 
@@ -557,6 +691,7 @@ def _parse_time_str_to_ticks(
     fps: float,
     start_seconds: float,
     is_duration: bool,
+    fps_code: int | None = None,
 ) -> int:
     s = text.strip()
     if s.lower().startswith("bar:") and ("|" in s or s.count(":") >= 3):
@@ -564,7 +699,8 @@ def _parse_time_str_to_ticks(
     if _TIMECODE_RE.match(s):
         return parse_time_to_ticks(
             Timecode(s), sample_rate=sample_rate, tempo_bpm=tempo_bpm, meter=meter,
-            timeline=timeline, fps=fps, start_seconds=start_seconds, is_duration=is_duration,
+            timeline=timeline, fps=fps, fps_code=fps_code,
+            start_seconds=start_seconds, is_duration=is_duration,
         )
     if m := _BAR_BEAT_PIPE_RE.match(s):
         return _bar_beat_to_ticks(
@@ -616,7 +752,9 @@ def parse_time_to_samples(
     meter: tuple[int, int] = (4, 4),
     timeline: PtxTimeConverter | None = None,
     fps: float = 24.0,
+    fps_code: int | None = None,
     start_seconds: float = 0.0,
+    start_frames: int | None = None,
     is_duration: bool = False,
 ) -> int:
     """Convert any ``TimeSpec`` into integer audio samples."""
@@ -632,8 +770,10 @@ def parse_time_to_samples(
     if isinstance(spec, Ms):
         return _safe_int_round((_require_finite_float(spec.value, "Ms") / 1000.0) * sample_rate, "Ms")
     if isinstance(spec, Timecode):
-        sec = _timecode_to_seconds(spec.value, fps, start_seconds=0.0 if is_duration else start_seconds)
-        return _safe_int_round(sec * sample_rate, "Timecode")
+        return _resolve_tc_to_samples(
+            spec.value, sample_rate, fps, fps_code=fps_code,
+            start_seconds=start_seconds, start_frames=start_frames, is_duration=is_duration,
+        )
     if isinstance(spec, (Ticks, BarBeat)) or _is_ptx_bar_beat(spec):
         tk = parse_time_to_ticks(spec, sample_rate=sample_rate, tempo_bpm=tempo_bpm, meter=meter, timeline=timeline)
         sec = timeline.ticks_to_seconds(tk) if timeline else (tk / TICKS_PER_QUARTER) * (60.0 / tempo_bpm)
@@ -641,8 +781,10 @@ def parse_time_to_samples(
     if isinstance(spec, str):
         s = spec.strip()
         if _TIMECODE_RE.match(s):
-            sec = _timecode_to_seconds(s, fps, start_seconds=0.0 if is_duration else start_seconds)
-            return _safe_int_round(sec * sample_rate, "Timecode")
+            return _resolve_tc_to_samples(
+                s, sample_rate, fps, fps_code=fps_code,
+                start_seconds=start_seconds, start_frames=start_frames, is_duration=is_duration,
+            )
         low = s.lower()
         if low.endswith("ms"):
             try:
@@ -658,7 +800,8 @@ def parse_time_to_samples(
             return _safe_parse_int(s, "samples")
         tk = parse_time_to_ticks(
             s, sample_rate=sample_rate, tempo_bpm=tempo_bpm, meter=meter,
-            timeline=timeline, fps=fps, start_seconds=start_seconds, is_duration=is_duration,
+            timeline=timeline, fps=fps, fps_code=fps_code,
+            start_seconds=start_seconds, start_frames=start_frames, is_duration=is_duration,
         )
         sec = timeline.ticks_to_seconds(tk) if timeline else (tk / TICKS_PER_QUARTER) * (60.0 / tempo_bpm)
         return _safe_int_round(sec * sample_rate, "TimeSpec")

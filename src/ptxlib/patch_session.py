@@ -221,6 +221,57 @@ def _resolve_marker_target(
     return resolved_num, trk.index, trk.name
 
 
+def _resolve_marker_ruler_id(session: PtxSession, ruler: str | int) -> int:
+    if isinstance(ruler, bool):
+        raise PtxValidationError(f"Invalid marker ruler reference: {ruler!r}")
+    if isinstance(ruler, int):
+        if not (0 <= ruler <= 0xFFFF_FFFF):
+            raise PtxValidationError(f"Marker ruler_id out of u32 range: {ruler!r}")
+        return ruler
+    hit = next((r for r in session.marker_rulers if r.name == ruler), None)
+    if hit is None:
+        low = ruler.strip().lower()
+        hit = next((r for r in session.marker_rulers if r.name.strip().lower() == low), None)
+    if hit is None:
+        raise PtxNotFoundError(f"Marker ruler {ruler!r} not found in .ptx session")
+    return hit.ruler_id
+
+
+def _set_2519_marker_ruler_populated(buf: bytearray, c2519_off: int, ruler_id: int, populated: bool) -> bool:
+    """Toggle the boolean population byte of ``0x2519 -> 0x251B -> 0x251C`` matching *ruler_id* in place."""
+    if c2519_off + 9 > len(buf) or buf[c2519_off] != 0x5A:
+        return False
+    end_2519 = min(len(buf), c2519_off + 7 + struct.unpack_from("<I", buf, c2519_off + 3)[0])
+    p251b = find_zchunk_offset(buf, 0x251B, c2519_off + 9, end_2519)
+    if p251b < 0 or p251b + 13 > end_2519:
+        return False
+    end_251b = min(end_2519, p251b + 7 + struct.unpack_from("<I", buf, p251b + 3)[0])
+    cnt = struct.unpack_from("<I", buf, p251b + 9)[0]
+    pos = p251b + 13
+    for _ in range(cnt):
+        if pos + 9 > end_251b or buf[pos] != 0x5A:
+            break
+        sz = struct.unpack_from("<I", buf, pos + 3)[0]
+        tag = struct.unpack_from("<H", buf, pos + 7)[0]
+        item_end = pos + 7 + sz
+        if item_end > end_251b:
+            break
+        if tag == 0x251C and item_end - (pos + 9) >= 11:
+            body_off = pos + 9
+            rid = struct.unpack_from("<H", buf, body_off)[0]
+            nlen = struct.unpack_from("<I", buf, body_off + 2)[0]
+            if (
+                rid == ruler_id
+                and item_end - body_off == 11 + nlen
+                and buf[body_off + 6 + nlen] in (0, 1)
+                and struct.unpack_from("<I", buf, body_off + 7 + nlen)[0] == ruler_id
+            ):
+                buf[body_off + 6 + nlen] = 1 if populated else 0
+                return True
+        pos = item_end
+    return False
+
+
 def patch_add_marker_on_buffer(
     ptx_buf: PtxBuffer,
     name: str,
@@ -234,6 +285,7 @@ def patch_add_marker_on_buffer(
     color_index: int = 0,
     color_rgb: tuple[int, int, int] | None = None,
     track: TrackRef | None = None,
+    ruler: str | int = 0,
     zoom_settings: bool = False,
     pre_post_roll_times: bool = False,
     track_visibility: bool = False,
@@ -244,10 +296,12 @@ def patch_add_marker_on_buffer(
     """Add a Memory Location / Marker to ``0x2030`` in-place on *ptx_buf* (synthesizing ``0x2030`` if absent)."""
     session = ptx_buf.session
     resolved_num, track_idx, track_name = _resolve_marker_target(session, number, track)
+    ruler_id = 0 if track_idx >= 0 else _resolve_marker_ruler_id(session, ruler)
     new_2077 = serialize_marker_2077(
         resolved_num, name, start_pos,
         end_pos=end_pos, reference=reference, time_properties=time_properties,
         comments=comments, color_index=color_index, color_rgb=color_rgb, track_index=track_idx,
+        ruler_id=ruler_id,
         zoom_settings=zoom_settings, pre_post_roll_times=pre_post_roll_times,
         track_visibility=track_visibility, track_heights=track_heights,
         group_enables=group_enables, window_configuration=window_configuration,
@@ -265,11 +319,18 @@ def patch_add_marker_on_buffer(
         if template_idx is not None:
             apply_inserted_top_chunk_index_0002(new_buf, template_idx, 0x2030, new_2030)
         ptx_buf.replace_data(new_buf)
+    if track_idx < 0:
+        p2519 = find_zchunk_offset(ptx_buf.data, 0x2519, 0x1F)
+        if p2519 >= 0:
+            _set_2519_marker_ruler_populated(ptx_buf.data, p2519, ruler_id, True)
     ptx_buf.invalidate()
-    return {
+    result: dict[str, Any] = {
         "action": "add_marker", "number": resolved_num, "name": name,
         "location": "Track" if track_idx >= 0 else "MainRuler", "track_name": track_name,
     }
+    if ruler_id != 0:
+        result["ruler_id"] = ruler_id
+    return result
 
 
 def patch_add_marker(
@@ -285,6 +346,7 @@ def patch_add_marker(
     color_index: int = 0,
     color_rgb: tuple[int, int, int] | None = None,
     track: TrackRef | None = None,
+    ruler: str | int = 0,
     zoom_settings: bool = False,
     pre_post_roll_times: bool = False,
     track_visibility: bool = False,
@@ -292,13 +354,13 @@ def patch_add_marker(
     group_enables: bool = False,
     window_configuration: bool = False,
 ) -> tuple[bytes, dict[str, Any]]:
-    """Add a Memory Location / Marker to ``0x2030`` (Main Ruler or Track marker)."""
+    """Add a Memory Location / Marker to ``0x2030`` (Main Ruler, secondary Marker Ruler, or Track marker)."""
     return run_validated_bytes_patch(
         ptx_raw,
         lambda buf: patch_add_marker_on_buffer(
             buf, name, start_pos,
             number=number, end_pos=end_pos, reference=reference, time_properties=time_properties,
-            comments=comments, color_index=color_index, color_rgb=color_rgb, track=track,
+            comments=comments, color_index=color_index, color_rgb=color_rgb, track=track, ruler=ruler,
             zoom_settings=zoom_settings, pre_post_roll_times=pre_post_roll_times,
             track_visibility=track_visibility, track_heights=track_heights,
             group_enables=group_enables, window_configuration=window_configuration,
@@ -314,6 +376,7 @@ def patch_delete_marker_on_buffer(ptx_buf: PtxBuffer, number: int) -> dict[str, 
     c2030 = session.chunk_map.get(0x2030)
     if c2030 is None:
         raise PtxNotFoundError(f"Marker #{number} not found in .ptx session")
+    target_marker = next((m for m in session.markers if m.number == number), None)
     ver, items, trailer = _split_2030_markers(c2030.raw)
     kept: list[bytes] = []
     removed = False
@@ -325,6 +388,15 @@ def patch_delete_marker_on_buffer(ptx_buf: PtxBuffer, number: int) -> dict[str, 
     if not removed:
         raise PtxNotFoundError(f"Marker #{number} not found in .ptx session")
     splice_top_chunk(ptx_buf.data, 0x2030, _build_2030_chunk(kept, version=ver, trailer=trailer))
+    if target_marker is not None and target_marker.location != "Track":
+        remaining_same_ruler = any(
+            m.number != number and m.location != "Track" and m.ruler_id == target_marker.ruler_id
+            for m in session.markers
+        )
+        if not remaining_same_ruler:
+            p2519 = find_zchunk_offset(ptx_buf.data, 0x2519, 0x1F)
+            if p2519 >= 0:
+                _set_2519_marker_ruler_populated(ptx_buf.data, p2519, target_marker.ruler_id, False)
     ptx_buf.invalidate()
     return {"action": "delete_marker", "number": number}
 

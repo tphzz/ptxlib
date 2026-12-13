@@ -35,6 +35,7 @@ from .codec import (
     splice_top_chunk,
 )
 from .models import (
+    CLIP_GAIN_NEG_INF_DB,
     GROUP_TYPE_MAP,
     MAX_GROUP_ID,
     PtxCorruptFileError,
@@ -63,6 +64,24 @@ def _require_finite_db(value: float, label: str) -> float:
     if not math.isfinite(val):
         raise PtxValidationError(f"{label} must be finite, got {value!r}")
     return val
+
+
+def _normalize_clip_gain_db(value: float | str, label: str) -> tuple[float, bool]:
+    """Normalize a clip gain dB argument, allowing ``-inf`` / ``'-inf'`` for Pro Tools' mute sentinel."""
+    if isinstance(value, bool):
+        raise PtxValidationError(f"{label} must be numeric or -inf, got {value!r}")
+    if isinstance(value, str) and value.strip().lower() in ("-inf", "-infinity"):
+        return CLIP_GAIN_NEG_INF_DB, False
+    try:
+        val = float(value)
+    except (TypeError, ValueError) as exc:
+        raise PtxValidationError(f"{label} must be numeric or -inf, got {value!r}") from exc
+    if val == -math.inf:
+        return CLIP_GAIN_NEG_INF_DB, False
+    if not math.isfinite(val):
+        raise PtxValidationError(f"{label} must be finite or -inf, got {value!r}")
+    clamped = max(-144.0, min(36.0, val))
+    return clamped, clamped != val
 
 
 def _patch_mixer_block_volume(buf: bytearray, blk_off: int, blk: bytes, val_tenths: int, tname: str) -> float:
@@ -189,7 +208,7 @@ def _build_2637_chunk(records: list[bytearray], version: int = 1, trailer: bytes
 
 def patch_clip_gains_on_buffer(
     ptx_buf: PtxBuffer,
-    track_clip_gains_db: Mapping[str, float],
+    track_clip_gains_db: Mapping[str, float | str],
     *,
     skip_empty_tracks: bool = False,
 ) -> dict[str, dict[str, Any]]:
@@ -240,7 +259,7 @@ def patch_clip_gains_on_buffer(
 
 def patch_clip_gains(
     ptx_raw: bytes,
-    track_clip_gains_db: dict[str, float],
+    track_clip_gains_db: Mapping[str, float | str],
 ) -> tuple[bytes, dict[str, dict[str, Any]]]:
     """Patch static Clip Gain (``-144.0`` to ``+36.0 dB``) via ``0x2637`` curves & ``0x2628`` links."""
     return run_validated_bytes_patch(ptx_raw, lambda buf: patch_clip_gains_on_buffer(buf, track_clip_gains_db))
@@ -250,11 +269,10 @@ def patch_clip_gain_at_on_buffer(
     ptx_buf: PtxBuffer,
     track_ref: TrackRef,
     clip_start_sample: int,
-    gain_db: float,
+    gain_db: float | str,
 ) -> dict[str, Any]:
     """Patch static Clip Gain on the clip placement at *clip_start_sample*, allocating a dedicated ``0x2637`` curve if needed."""
-    val_db = _require_finite_db(gain_db, f"Clip gain on {track_ref!r} at {clip_start_sample}")
-    clamped = max(-144.0, min(36.0, val_db))
+    clamped, was_clamped = _normalize_clip_gain_db(gain_db, f"Clip gain on {track_ref!r} at {clip_start_sample}")
     session = ptx_buf.session
     trk = resolve_track(ptx_buf, track_ref, expected_types=("Audio",))
     target_plcs = [c for c in trk.clips if not c.is_compound and c.start_sample == clip_start_sample]
@@ -276,8 +294,9 @@ def patch_clip_gain_at_on_buffer(
         if clip.clip_gain_curve_index >= 0:
             curve_refcounts[clip.clip_gain_curve_index] = curve_refcounts.get(clip.clip_gain_curve_index, 0) + 1
     clip_targets: dict[int, tuple[list[str], float]] = {ci: ([trk.name], clamped) for ci in cidxs}
+    summary_db = -144.0 if clamped <= -144.0 else round(clamped, 2)
     summary: dict[str, dict[str, Any]] = {
-        trk.name: {"target_db": round(clamped, 2), "clamped": clamped != val_db, "clip_count": len(cidxs)}
+        trk.name: {"target_db": summary_db, "clamped": was_clamped, "clip_count": len(cidxs)}
     }
     chunk_end = min(len(ptx_buf.data), c262a.offset + 7 + c262a.size)
     snapshot = bytes(ptx_buf.data)
@@ -312,22 +331,22 @@ def patch_clip_gain_at_on_buffer(
 
 def _resolve_clip_gain_targets(
     session: PtxSession,
-    track_clip_gains_db: Mapping[str, float],
+    track_clip_gains_db: Mapping[str, float | str],
     *,
     skip_empty_tracks: bool = False,
 ) -> tuple[dict[int, tuple[list[str], float]], dict[str, dict[str, Any]]]:
     clip_targets: dict[int, tuple[list[str], float]] = {}
     summary: dict[str, dict[str, Any]] = {}
     for tname, db in track_clip_gains_db.items():
-        val_db = _require_finite_db(db, f"Clip gain for {tname!r}")
+        clamped, was_clamped = _normalize_clip_gain_db(db, f"Clip gain for {tname!r}")
+        summary_db = -144.0 if clamped <= -144.0 else round(clamped, 2)
         trk = session.track_by_name(tname)
         if trk is None:
             raise PtxNotFoundError(f"Track {tname!r} not found in .ptx session")
-        clamped = max(-144.0, min(36.0, val_db))
         indices = sorted({pl.clip_index for pl in trk.clips if not pl.is_compound})
         if not indices:
             if skip_empty_tracks:
-                summary[trk.name] = {"target_db": round(clamped, 2), "clamped": clamped != val_db, "clip_count": 0}
+                summary[trk.name] = {"target_db": summary_db, "clamped": was_clamped, "clip_count": 0}
                 continue
             has_compound = any(pl.is_compound for pl in trk.clips)
             msg = (
@@ -349,7 +368,7 @@ def _resolve_clip_gain_targets(
                 prev_tracks.append(trk.name)
             else:
                 clip_targets[ci] = ([trk.name], clamped)
-        summary[trk.name] = {"target_db": round(clamped, 2), "clamped": clamped != val_db, "clip_count": len(indices)}
+        summary[trk.name] = {"target_db": summary_db, "clamped": was_clamped, "clip_count": len(indices)}
     return clip_targets, summary
 
 
@@ -393,6 +412,25 @@ def _is_exclusive_static_curve(records: list[bytearray], curve_refcounts: dict[i
     return len(rec) == 30 and struct.unpack_from("<I", rec, 10)[0] == 1
 
 
+_V4_2628_TAIL_MARKER = b"\x00\x00\x00\x00\xff\xff\x04\x00\x04\x00"
+
+
+def _resolve_2628_clip_gain_rel_offset(b28: bytes, ci: int, track_label: str) -> int:
+    b28_ver = struct.unpack_from("<H", b28, 1)[0] if len(b28) >= 3 else 0
+    _cname, after_name = read_lp_str(b28, 9, max_len=256)
+    if b28_ver >= 5 and len(b28) >= 31 and after_name <= len(b28) - 22:
+        return len(b28) - 22
+    if (
+        b28_ver == 4
+        and len(b28) >= 46
+        and after_name + 5 <= len(b28) - 37
+        and b28[-2:] == b"\x00\x00"
+        and b28[-37:-27] == _V4_2628_TAIL_MARKER
+    ):
+        return len(b28) - 6
+    raise PtxCorruptFileError(f"Clip {ci} ({track_label}) uses unsupported 0x2628 version {b28_ver}")
+
+
 def _write_single_clip_gain(
     buf: bytearray,
     pos: int,
@@ -410,11 +448,8 @@ def _write_single_clip_gain(
     if not s28_spans:
         raise PtxCorruptFileError(f"Clip {ci} ({track_names[0]}) missing 0x2628 header")
     b28_rel, b28 = s28_spans[0]
-    b28_ver = struct.unpack_from("<H", b28, 1)[0] if len(b28) >= 3 else 0
-    _cname, after_name = read_lp_str(b28, 9, max_len=256)
-    if b28_ver < 5 or len(b28) < 31 or after_name > len(b28) - 22:
-        raise PtxCorruptFileError(f"Clip {ci} ({track_names[0]}) uses unsupported 0x2628 version {b28_ver}")
-    idx_off = pos + b28_rel + len(b28) - 22
+    rel_idx_off = _resolve_2628_clip_gain_rel_offset(b28, ci, track_names[0])
+    idx_off = pos + b28_rel + rel_idx_off
     cur_idx = struct.unpack_from("<i", buf, idx_off)[0]
     if _is_exclusive_static_curve(records, curve_refcounts, cur_idx):
         struct.pack_into("<f", records[cur_idx], 26, float(target_db))

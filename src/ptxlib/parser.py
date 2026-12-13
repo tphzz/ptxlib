@@ -54,6 +54,7 @@ from .models import (
     PtxInsert,
     PtxKeySignature,
     PtxMarker,
+    PtxMarkerRuler,
     PtxMeterEvent,
     PtxMidiChunk,
     PtxMidiClip,
@@ -89,6 +90,7 @@ from .parser_timeline import (
     parse_compound_clips,
     parse_fades_2630,
     parse_key_signatures_2433,
+    parse_marker_rulers_2519,
     parse_markers_2030,
     parse_meter_2029,
     parse_midi_data,
@@ -257,6 +259,7 @@ class PtxSession:
         self.tempo_event_count_declared: int = 0
         self.has_unparsed_tempo_ramps: bool = False
         self.meter_events: list[PtxMeterEvent] = []
+        self.marker_rulers: list[PtxMarkerRuler] = []
         self.markers: list[PtxMarker] = []
         self.io_paths: list[PtxSignalPath] = []
         self.signal_paths: list[PtxSignalPath] = []
@@ -321,6 +324,10 @@ class PtxSession:
         if found is None:
             raise PtxNotFoundError(f"Marker {name_or_number!r} not found in session")
         return found
+
+    def markers_for_ruler(self, ruler: str | int) -> list[PtxMarker]:
+        """Return ruler markers assigned to marker ruler *ruler* (ordinal ID or exact ruler name)."""
+        return self.timeline.markers_for_ruler(ruler)
 
     def track(self, name_or_index: str | int) -> PtxTrack:
         """Return the matching track or raise :class:`PtxNotFoundError`."""
@@ -575,6 +582,7 @@ class PtxSession:
             "warnings": list(self.warnings),
             "tempo_events": [asdict(e) for e in self.tempo_events],
             "meter_events": [asdict(m) for m in self.meter_events],
+            "marker_rulers": [asdict(r) for r in self.marker_rulers],
             "markers": [asdict(m) for m in self.markers],
             "signal_paths": [asdict(sp) for sp in self.signal_paths],
             "io_paths": [asdict(sp) for sp in self.io_paths],
@@ -1154,4 +1162,8 @@ class PtxSession:
                     trk.is_folder_open = not bool(entry[tail_off + 1])
 
     def _parse_markers(self) -> None:
-        self.markers = parse_markers_2030(self.chunks, self.info.sample_rate, tracks=self.tracks)
+        c2519 = self.chunk_map.get(0x2519)
+        self.marker_rulers = parse_marker_rulers_2519(c2519.raw) if c2519 else []
+        self.markers = parse_markers_2030(
+            self.chunks, self.info.sample_rate, tracks=self.tracks, marker_rulers=self.marker_rulers,
+        )

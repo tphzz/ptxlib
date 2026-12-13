@@ -24,6 +24,7 @@ from .aax_catalog import AaxPluginCatalog, AaxPluginVariant
 from .codec import atomic_write_bytes, read_file_bounded
 from .models import (
     FPS_CODE_MAP,
+    FPS_EXACT_RATIOS,
     RC_BASE_MAP,
     PtxBusRequest,
     PtxClipAttributesPatch,
@@ -59,6 +60,8 @@ from .units import (
     PullSpec,
     SlotSpec,
     TimeSpec,
+    _parse_tc_parts,
+    _tc_parts_to_frames,
     _timecode_to_seconds,
     build_sequential_meter_events,
     normalize_timebase,
@@ -102,18 +105,18 @@ class ClipEditor:
     def _ed(self) -> PtxSessionEditor:
         return self._track._ed
 
-    def set_gain(self, gain_db: float) -> ClipEditor:
-        """Set static Clip Gain (dB) on this clip placement."""
+    def set_gain(self, gain_db: float | str) -> ClipEditor:
+        """Set static Clip Gain (dB or ``-inf``) on this clip placement."""
         self._ed()._builder.set_clip_gain_at(self._track.name, self._start, gain_db)
         return self
 
     def automate_gain(
-        self, points: Sequence[tuple[TimeSpec, float]], *, timebase: str = "Samples",
+        self, points: Sequence[tuple[TimeSpec, float]], *, timebase: str = "Samples", merge: bool = False,
     ) -> ClipEditor:
-        """Write a multi-point Clip Gain curve (relative to clip start) onto this clip."""
+        """Write or merge a multi-point Clip Gain curve (relative to clip start) onto this clip."""
         tb = normalize_timebase(timebase)
         resolved = [(self._ed()._to_pos(t, tb, is_duration=True), float(v)) for t, v in points]
-        self._ed()._builder.set_clip_gain_curve_at(self._track.name, self._start, resolved, timebase=tb)
+        self._ed()._builder.set_clip_gain_curve_at(self._track.name, self._start, resolved, timebase=tb, merge=merge)
         return self
 
     def set_mute(self, muted: bool = True) -> ClipEditor:
@@ -217,6 +220,38 @@ class ClipEditor:
         self._ed()._builder.split_clip(self._track.name, self._start, at_smp)
         return self, ClipEditor(self._track, at_smp)
 
+    def split_with_crossfade(
+        self,
+        at: TimeSpec,
+        *,
+        length: TimeSpec,
+        pre_length: TimeSpec | None = None,
+        link: str = "equal_power",
+    ) -> tuple[ClipEditor, ClipEditor]:
+        """Atomically split this clip at *at* and insert a linked crossfade across the splice."""
+        at_smp = self._ed()._to_samples(at)
+        tot_smp = self._ed()._to_samples(length, is_duration=True)
+        pre_smp = self._ed()._to_samples(pre_length, is_duration=True) if pre_length is not None else None
+        self._ed()._builder.split_with_crossfade(
+            self._track.name, self._start, at_smp, tot_smp, pre_samples=pre_smp, crossfade_link=link,
+        )
+        return self, ClipEditor(self._track, at_smp)
+
+    def keep_regions(
+        self,
+        regions: Sequence[tuple[TimeSpec, TimeSpec]],
+        *,
+        names: Sequence[str] | None = None,
+    ) -> list[ClipEditor]:
+        """Carve this clip placement into non-overlapping retained ``(start, end)`` fragments."""
+        resolved = [(self._ed()._to_samples(s), self._ed()._to_samples(e)) for s, e in regions]
+        self._ed()._builder.keep_clip_regions(self._track.name, self._start, resolved, fragment_names=names)
+        if resolved:
+            ordered = sorted(resolved, key=lambda r: (r[0], r[1]))
+            self._start = ordered[0][0]
+            return [ClipEditor(self._track, s) for s, _ in ordered]
+        return []
+
     def move_to(self, at: TimeSpec) -> ClipEditor:
         """Move this clip placement (and attached fades) to *at*."""
         target = self._ed()._to_samples(at)
@@ -237,6 +272,29 @@ class ClipEditor:
         target = self._ed()._to_samples(at)
         self._ed()._builder.place_clip(self._track.name, self._start, target)
         return ClipEditor(self._track, target)
+
+    def relink_to(
+        self,
+        *,
+        source_audio_path: str | Path,
+        new_audio_path: str | Path,
+        new_clip_name: str | None = None,
+        replacement_audio_path: str | Path | None = None,
+        clip_name: str | None = None,
+        session_dir: str | Path | None = None,
+    ) -> ClipEditor:
+        """Clone *source_audio_path* with fresh BWF/Pro Tools identity and relink only this clip placement."""
+        self._ed()._builder.relink_clip(
+            self._track.name,
+            self._start,
+            source_audio_path=source_audio_path,
+            new_audio_path=new_audio_path,
+            new_clip_name=new_clip_name,
+            replacement_audio_path=replacement_audio_path,
+            clip_name=clip_name,
+            session_dir=session_dir,
+        )
+        return self
 
     def delete(self) -> TrackEditor:
         """Remove this clip placement from the track timeline."""
@@ -541,43 +599,61 @@ class TrackEditor:
         self._ed._builder.remove_insert(self.name, slot)
         return self
 
-    def automate_volume(self, points: Sequence[tuple[TimeSpec, float]], *, timebase: str | None = None) -> TrackEditor:
-        """Write a multi-point track volume automation curve."""
+    def automate_volume(
+        self, points: Sequence[tuple[TimeSpec, float]], *, timebase: str | None = None, merge: bool = False,
+    ) -> TrackEditor:
+        """Write or merge a multi-point track volume automation curve."""
         tb = self._effective_timebase(timebase)
         resolved = [(self._ed._to_pos(t, tb), float(v)) for t, v in points]
-        self._ed._builder.set_track_automation(self.name, "volume", resolved, timebase=tb)
+        self._ed._builder.set_track_automation(self.name, "volume", resolved, timebase=tb, merge=merge)
         return self
 
-    def automate_mute(self, points: Sequence[tuple[TimeSpec, bool | int]], *, timebase: str | None = None) -> TrackEditor:
-        """Write a multi-point track mute automation curve."""
+    def add_volume_node(self, at: TimeSpec, db: float, *, timebase: str | None = None) -> TrackEditor:
+        """Insert or update a single track volume automation breakpoint while preserving existing points."""
+        tb = self._effective_timebase(timebase)
+        self._ed._builder.add_automation_point(self.name, "volume", self._ed._to_pos(at, tb), float(db), timebase=tb)
+        return self
+
+    def automate_mute(
+        self, points: Sequence[tuple[TimeSpec, bool | int]], *, timebase: str | None = None, merge: bool = False,
+    ) -> TrackEditor:
+        """Write or merge a multi-point track mute automation curve."""
         tb = self._effective_timebase(timebase)
         resolved = [(self._ed._to_pos(t, tb), 1.0 if v else 0.0) for t, v in points]
-        self._ed._builder.set_track_automation(self.name, "mute", resolved, timebase=tb)
+        self._ed._builder.set_track_automation(self.name, "mute", resolved, timebase=tb, merge=merge)
         return self
 
-    def automate_pan(self, points: Sequence[tuple[TimeSpec, int]], *, right: bool = False, timebase: str | None = None) -> TrackEditor:
-        """Write a multi-point pan automation curve (left or right channel)."""
+    def automate_pan(
+        self, points: Sequence[tuple[TimeSpec, int]], *, right: bool = False, timebase: str | None = None, merge: bool = False,
+    ) -> TrackEditor:
+        """Write or merge a multi-point pan automation curve (left or right channel)."""
         tb = self._effective_timebase(timebase)
         resolved = [(self._ed._to_pos(t, tb), float(v)) for t, v in points]
-        self._ed._builder.set_track_automation(self.name, "pan_right" if right else "pan_left", resolved, timebase=tb)
+        self._ed._builder.set_track_automation(
+            self.name, "pan_right" if right else "pan_left", resolved, timebase=tb, merge=merge,
+        )
         return self
 
-    def automate_send(self, slot: SlotSpec, parameter: str, points: Sequence[tuple[TimeSpec, float]], *, timebase: str | None = None) -> TrackEditor:
-        """Write a multi-point send automation curve on *slot*."""
+    def automate_send(
+        self, slot: SlotSpec, parameter: str, points: Sequence[tuple[TimeSpec, float]],
+        *, timebase: str | None = None, merge: bool = False,
+    ) -> TrackEditor:
+        """Write or merge a multi-point send automation curve on *slot*."""
         tb = self._effective_timebase(timebase)
         resolved = [(self._ed._to_pos(t, tb), float(v)) for t, v in points]
-        self._ed._builder.set_send_automation(self.name, slot, parameter, resolved, timebase=tb)
+        self._ed._builder.set_send_automation(self.name, slot, parameter, resolved, timebase=tb, merge=merge)
         return self
 
     def automate_plugin(
         self, slot: SlotSpec, param_id: str, points: Sequence[tuple[TimeSpec, float]],
-        *, param_name: str | None = None, param_index: int = 0, timebase: str | None = None,
+        *, param_name: str | None = None, param_index: int = 0, timebase: str | None = None, merge: bool = False,
     ) -> TrackEditor:
-        """Write a multi-point plugin parameter automation lane (``0x260B``) on *slot*."""
+        """Write or merge a multi-point plugin parameter automation lane (``0x260B``) on *slot*."""
         tb = self._effective_timebase(timebase)
         resolved = [(self._ed._to_pos(t, tb), float(v)) for t, v in points]
         self._ed._builder.set_plugin_automation(
-            self.name, slot, param_id, resolved, param_name=param_name, param_index=param_index, timebase=tb,
+            self.name, slot, param_id, resolved,
+            param_name=param_name, param_index=param_index, timebase=tb, merge=merge,
         )
         return self
 
@@ -647,6 +723,11 @@ class TrackEditor:
         self._ed._builder.create_clip_group(self.name, self._ed._to_samples(start), self._ed._to_samples(end), name)
         return self
 
+    def create_empty_clip_group(self, name: str, *, start: TimeSpec, end: TimeSpec) -> TrackEditor:
+        """Create an empty named Clip Group spanning ``[start, end)`` on this Audio track."""
+        self._ed._builder.create_empty_clip_group(self.name, self._ed._to_samples(start), self._ed._to_samples(end), name)
+        return self
+
     def dissolve_clip_group(self, name_or_start: TimeSpec) -> TrackEditor:
         """Dissolve a clip group by its group name or timeline start position."""
         if isinstance(name_or_start, str):
@@ -666,6 +747,33 @@ class TrackEditor:
     def clip_at(self, position: TimeSpec) -> ClipEditor:
         """Return a fluent :class:`ClipEditor` handle for the clip placement at *position*."""
         return ClipEditor(self, self._ed._to_samples(position))
+
+    def import_audio(
+        self,
+        audio_path: str | Path,
+        *,
+        at: TimeSpec = 0,
+        clip_name: str | None = None,
+        source_offset: TimeSpec = 0,
+        length: TimeSpec | None = None,
+        spot_to_bwf: bool = False,
+        session_dir: str | Path | None = None,
+    ) -> TrackEditor:
+        """Import a WAV/AIFF audio file into the session and place it onto this Audio track."""
+        start_smp = 0 if spot_to_bwf else self._ed._to_samples(at)
+        src_smp = self._ed._to_samples(source_offset, is_duration=True)
+        len_smp = self._ed._to_samples(length, is_duration=True) if length is not None else None
+        self._ed._builder.import_audio(
+            self.name,
+            audio_path,
+            start_smp,
+            clip_name=clip_name,
+            source_offset=src_smp,
+            length_samples=len_smp,
+            spot_to_bwf=spot_to_bwf,
+            session_dir=session_dir,
+        )
+        return self
 
 
 class PtxSessionEditor:
@@ -871,18 +979,40 @@ class PtxSessionEditor:
         )
         return PtxTimeline(proxy)
 
+    def _fps_code(self) -> int | None:
+        return self._fps_code_override if self._fps_code_override is not None else self._session.info.fps_code
+
+    def _effective_start_frames(self, tl: PtxTimeline) -> int | None:
+        if self._start_frames_override is not None:
+            return tl._scaled_start_frames()
+        if self._fps_code_override is not None and self._fps_code_override in FPS_EXACT_RATIOS:
+            tc = self._session.info.start_timecode
+            if tc:
+                ratio = FPS_EXACT_RATIOS[self._fps_code_override]
+                try:
+                    hh, mm, ss, ff, _ = _parse_tc_parts(tc, ratio[2], is_drop=ratio[3], is_duration=False)
+                    return _tc_parts_to_frames(hh, mm, ss, ff, ratio[2], is_drop=ratio[3], is_duration=False)
+                except PtxValidationError:
+                    return None
+            return None
+        return tl._scaled_start_frames()
+
     def _to_samples(self, spec: TimeSpec, *, is_duration: bool = False) -> int:
+        tl = self._active_timeline()
         return parse_time_to_samples(
             spec, sample_rate=self._sr(), tempo_bpm=self._bpm(), meter=self._meter(),
-            timeline=self._active_timeline(), fps=self._fps(),
-            start_seconds=self._start_seconds(), is_duration=is_duration,
+            timeline=tl, fps=self._fps(), fps_code=self._fps_code(),
+            start_seconds=self._start_seconds(), start_frames=self._effective_start_frames(tl),
+            is_duration=is_duration,
         )
 
     def _to_ticks(self, spec: TimeSpec, *, is_duration: bool = False) -> int:
+        tl = self._active_timeline()
         return parse_time_to_ticks(
             spec, sample_rate=self._sr(), tempo_bpm=self._bpm(), meter=self._meter(),
-            timeline=self._active_timeline(), fps=self._fps(),
-            start_seconds=self._start_seconds(), is_duration=is_duration,
+            timeline=tl, fps=self._fps(), fps_code=self._fps_code(),
+            start_seconds=self._start_seconds(), start_frames=self._effective_start_frames(tl),
+            is_duration=is_duration,
         )
 
     def _to_pos(self, spec: TimeSpec, timebase: str | None, *, is_duration: bool = False) -> int:
@@ -1056,7 +1186,15 @@ class PtxSessionEditor:
         self._builder.set_timeline_transport(loop_playback=loop_playback, record_mode=record_mode)
         return self
 
-    def add_marker(self, name: str, *, at: TimeSpec, comment: str = "", color: ColorSpec | None = None) -> Self:
+    def add_marker(
+        self,
+        name: str,
+        *,
+        at: TimeSpec,
+        comment: str = "",
+        color: ColorSpec | None = None,
+        ruler: str | int = 0,
+    ) -> Self:
         """Add a Memory Location / Marker at *at*."""
         smp = self._to_samples(at)
         cidx = (
@@ -1064,7 +1202,7 @@ class PtxSessionEditor:
             if color is None or (isinstance(color, str) and color.strip().lower() in ("", "none", "default"))
             else parse_color_index(color)
         )
-        self._builder.add_marker(name, smp, comments=comment, color_index=cidx)
+        self._builder.add_marker(name, smp, comments=comment, color_index=cidx, ruler=ruler)
         return self
 
     def delete_marker(self, number_or_name: int | str) -> Self:
@@ -1119,6 +1257,25 @@ class PtxSessionEditor:
     def rename_clips(self, renames: Mapping[str, str]) -> Self:
         """Batch-rename clips in ``0x262A``."""
         self._builder.rename_clips(renames)
+        return self
+
+    def create_subclip(
+        self,
+        source_clip: str | int,
+        new_name: str,
+        *,
+        source_offset: TimeSpec = 0,
+        length: TimeSpec,
+        sync_point: TimeSpec = 0,
+    ) -> Self:
+        """Create an unplaced virtual subclip definition in ``0x262A`` derived from *source_clip*."""
+        self._builder.create_subclip(
+            source_clip,
+            new_name,
+            self._to_samples(source_offset, is_duration=True),
+            self._to_samples(length, is_duration=True),
+            sync_point_samples=self._to_samples(sync_point, is_duration=True),
+        )
         return self
 
     def _resolve_editor_track_name(self, ref: TrackEditor | TrackRef) -> str | None:
