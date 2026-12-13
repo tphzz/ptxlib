@@ -10,24 +10,22 @@ import struct
 import pytest
 
 from ptxlib import (
-    CLIP_GAIN_NEG_INF_BYTES,
-    CLIP_GAIN_NEG_INF_DB,
-    FPS_EXACT_RATIOS,
     PtxBuffer,
     PtxCorruptFileError,
     PtxSession,
     PtxSessionBuilder,
     PtxValidationError,
-    patch_clip_gains,
     resolve_audio_events,
     samples_to_timecode_exact,
     timecode_to_samples_exact,
     verify_directory_0002,
 )
-from ptxlib.codec import find_subchunk_spans
-from ptxlib.parser_timeline import parse_fades_2630
-from ptxlib.writer_chunks import serialize_clip_core_2628_dims
-from ptxlib.writer_primitives import build_zchunk, encode_lp_str, generate_ptx_uuid
+from ptxlib.constants import CLIP_GAIN_NEG_INF_BYTES, CLIP_GAIN_NEG_INF_DB, FPS_EXACT_RATIOS
+from ptxlib.patches import patch_clip_gains
+from ptxlib._core.codec import find_subchunk_spans
+from ptxlib._parsing.parser_timeline import parse_fades_2630
+from ptxlib._writing.chunks import serialize_clip_core_2628_dims
+from ptxlib._writing.primitives import build_zchunk, encode_lp_str, generate_ptx_uuid
 
 
 def _make_wav(path: Path, *, sample_rate: int = 48000, channels: int = 1, bit_depth: int = 24, frames: int = 96000) -> Path:
@@ -219,7 +217,7 @@ def test_genuine_v4_2628_clip_gain_read_write_and_malformed_rejection(tmp_path: 
     )
     delta = len(new_262a) - len(c262a.raw)
     ptx_buf.data[c262a.offset : c262a.offset + len(c262a.raw)] = new_262a
-    from ptxlib.codec import shift_index_0002
+    from ptxlib._core.codec import shift_index_0002
 
     shift_index_0002(ptx_buf.data, c262a.offset + len(c262a.raw), delta)
     v4_raw = ptx_buf.to_encrypted()

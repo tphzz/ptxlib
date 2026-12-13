@@ -6,21 +6,17 @@ import struct
 
 import pytest
 
-from ptxlib import (
-    AUDIO_4CC_FORMAT_MAP,
-    AUDIO_FORMAT_MAP,
-    TICKS_PER_QUARTER,
-    ZERO_TICKS,
-    PtxSession,
+from ptxlib import PtxSession, verify_directory_0002
+from ptxlib.constants import AUDIO_4CC_FORMAT_MAP, AUDIO_FORMAT_MAP, TICKS_PER_QUARTER, ZERO_TICKS
+from ptxlib.lowlevel import (
     build_index_0002_from_scratch,
     decode_ticks_relative,
     decode_ticks_signed,
     encrypt_ptx,
-    verify_directory_0002,
 )
-from ptxlib.models import PTX_MAGIC, UUID_PREFIX
-from ptxlib.parser_timeline import parse_audio_files_1004
-from ptxlib.writer_primitives import serialize_index_0002
+from ptxlib._core.models import PTX_MAGIC, UUID_PREFIX
+from ptxlib._parsing.parser_timeline import parse_audio_files_1004
+from ptxlib._writing.primitives import serialize_index_0002
 
 
 def _zchunk(tag: int, body: bytes, version: int = 1) -> bytes:

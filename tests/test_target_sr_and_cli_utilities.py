@@ -12,16 +12,16 @@ from ptxlib import (
     PtxSession,
     PtxSessionBuilder,
     PtxValidationError,
-    encrypt_ptx,
     generate_missing_audio,
     read_bwf_metadata,
     relink_check,
     write_placeholder_aiff,
     write_placeholder_wav,
 )
+from ptxlib.lowlevel import encrypt_ptx
 from ptxlib.cli import main as cli_main
-from ptxlib.models import PTX_MAGIC, UUID_PREFIX
-from ptxlib.wav_probe import probe_aiff_header, probe_wav_header
+from ptxlib._core.models import PTX_MAGIC, UUID_PREFIX
+from ptxlib._core.audio_media import probe_aiff_header, probe_wav_header
 
 
 def _zchunk(tag: int, body: bytes, version: int = 1) -> bytes:

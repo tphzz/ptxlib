@@ -6,9 +6,9 @@ import struct
 
 import pytest
 
-from ptxlib import (
-    PT12_COLOR_PALETTE,
-    PtxSession,
+from ptxlib import PtxSession
+from ptxlib.constants import PT12_COLOR_PALETTE
+from ptxlib.lowlevel import (
     closest_pt_color_index,
     decrypt_ptx,
     encrypt_ptx,
@@ -31,7 +31,7 @@ from ptxlib.lowlevel import (
     serialize_playlist_1014,
     shift_parsed_index_0002,
 )
-from ptxlib.parser_timeline import (
+from ptxlib._parsing.parser_timeline import (
     _parse_region_core_2628,
     parse_audio_files_1004,
     parse_playlists_1015,

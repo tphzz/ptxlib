@@ -7,18 +7,14 @@ import struct
 
 import pytest
 
-from ptxlib import (
-    PtxBuffer,
-    PtxSession,
-    PtxSessionBuilder,
-    PtxValidationError,
+from ptxlib import PtxBuffer, PtxSession, PtxSessionBuilder, PtxValidationError, verify_directory_0002
+from ptxlib.patches import (
     patch_add_automation_point,
     patch_plugin_automation,
     patch_send_automation,
     patch_track_automation,
-    verify_directory_0002,
 )
-from ptxlib.patch_clip_ops import patch_keep_clip_regions_on_buffer, patch_split_with_crossfade_on_buffer
+from ptxlib._patching.clip_ops import patch_keep_clip_regions_on_buffer, patch_split_with_crossfade_on_buffer
 
 
 def _make_wav(path: Path, *, sample_rate: int = 48000, channels: int = 1, bit_depth: int = 24, frames: int = 192000) -> Path:

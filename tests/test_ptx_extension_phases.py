@@ -26,8 +26,6 @@ import wave
 import pytest
 
 from ptxlib import (
-    FPS_CODE_MAP,
-    STOCK_AVID_PLUGINS,
     AaxPresetLibrary,
     BarBeat,
     Ms,
@@ -57,13 +55,9 @@ from ptxlib import (
     Seconds,
     Ticks,
     Timecode,
-    build_index_0002_from_scratch,
     create_blank_ptx_bytes,
-    decode_insert_parameters,
-    decrypt_ptx,
     diff_ptx_chunks,
     diff_ptx_sessions,
-    encrypt_ptx,
     format_key_signature,
     lookup_stock_plugin,
     parse_color_index,
@@ -74,6 +68,21 @@ from ptxlib import (
     parse_slot_index,
     parse_time_to_samples,
     parse_time_to_ticks,
+    read_tfx_preset,
+    rebuild_directory_0002,
+    relink_check,
+    verify_directory_0002,
+    write_offline_ptx_session,
+)
+from ptxlib.constants import FPS_CODE_MAP, STOCK_AVID_PLUGINS
+from ptxlib.lowlevel import (
+    build_index_0002_from_scratch,
+    decode_insert_parameters,
+    decrypt_ptx,
+    encrypt_ptx,
+    validate_index_0002,
+)
+from ptxlib.patches import (
     patch_add_buses,
     patch_add_insert,
     patch_add_midi_clip,
@@ -89,14 +98,8 @@ from ptxlib import (
     patch_track_io,
     patch_track_sends,
     patch_track_user_delay,
-    read_tfx_preset,
-    rebuild_directory_0002,
-    relink_check,
-    validate_index_0002,
-    verify_directory_0002,
-    write_offline_ptx_session,
 )
-from ptxlib.writer_midi import serialize_centered_fade_262f
+from ptxlib._writing.midi import serialize_centered_fade_262f
 
 
 def _write_test_wav(path: Path, *, sr: int = 48000, channels: int = 1, sampwidth: int = 3, frames: int = 48000) -> Path:
@@ -657,7 +660,7 @@ def test_regression_bus_id_parity_sidechain_and_rename() -> None:
 
 
 def test_regression_pull_codes_high_fps_and_units_validation() -> None:
-    from ptxlib.models import AUDIO_PULL_CODE_MAP
+    from ptxlib._core.models import AUDIO_PULL_CODE_MAP
 
     assert parse_pull_code("+0.1%") == 12011
     assert AUDIO_PULL_CODE_MAP[12011] == "+0.1%"
@@ -703,7 +706,7 @@ def test_regression_folder_cycle_nonempty_reparent_and_track_order() -> None:
 
 
 def test_regression_auto_level_alias_vca_guard_discrete_and_elck() -> None:
-    from ptxlib.writer_primitives import encode_plugin_auto_lane_260b
+    from ptxlib._writing.primitives import encode_plugin_auto_lane_260b
 
     b = PtxSessionBuilder(sample_rate=48000)
     k = b.add_audio_track("Kick", format="Mono")
@@ -777,7 +780,7 @@ def test_regression_shared_wav_dedup_fade_out_tempo_and_rf64(tmp_path: Path) -> 
 
 def test_51_skeleton_expansion_and_corrupt_ptx_rejection() -> None:
     """5.1 <=4KB skeletons keep valid xor_delta when expanded past 4KB; garbage payloads raise."""
-    from ptxlib.models import PTX_MAGIC, PtxCorruptFileError
+    from ptxlib._core.models import PTX_MAGIC, PtxCorruptFileError
 
     b = PtxSessionBuilder(sample_rate=48000, bit_depth=24, io_preset="5.1", main_out="Out 1-6")
     for idx in range(4):
@@ -830,9 +833,9 @@ def test_instrument_0x2621_full_mixer_and_bus_rename() -> None:
 
 def test_1029_live_dsp_alignment_stock_trim_and_tfx(tmp_path: Path) -> None:
     """0x1029 live fields align at +96/+100/+108/+136; Stock Trim defaults to 0.0 dB; multi-chunk .tfx count=1."""
-    from ptxlib.codec import find_subchunk_spans
-    from ptxlib.stock_plugins import build_stock_plugin_1038, lookup_stock_plugin
-    from ptxlib.tfx_presets import TfxChunk, TfxPreset
+    from ptxlib._core.codec import find_subchunk_spans
+    from ptxlib._core.stock_plugins import build_stock_plugin_1038, lookup_stock_plugin
+    from ptxlib._core.tfx_presets import TfxChunk, TfxPreset
 
     b = PtxSessionBuilder(sample_rate=48000)
     verb = b.add_bus("Verb", format="Stereo")
@@ -854,7 +857,7 @@ def test_1029_live_dsp_alignment_stock_trim_and_tfx(tmp_path: Path) -> None:
     assert struct.unpack_from("<i", s1029, 136)[0] == 50
 
     # Stock Trim default gain must be 0.0 dB unity (not +4.73 dB) + 56-byte BE header + trailing 4 zero bytes
-    from ptxlib import decode_insert_parameters
+    from ptxlib.lowlevel import decode_insert_parameters
 
     ins = sess.track("Kick").insert("A")
     assert ins is not None and ins.state is not None
@@ -868,7 +871,7 @@ def test_1029_live_dsp_alignment_stock_trim_and_tfx(tmp_path: Path) -> None:
         build_stock_plugin_1038(lookup_stock_plugin("Trim"), params={"nonexistent_param": 1.0})
 
     # Verify subchunk-chain framing across all 17 stock plugins (including Click II and Mod Delay III)
-    from ptxlib.stock_plugins import STOCK_AVID_PLUGINS, decode_stock_binary_params
+    from ptxlib._core.stock_plugins import STOCK_AVID_PLUGINS, decode_stock_binary_params
 
     for sp in STOCK_AVID_PLUGINS:
         c38 = build_stock_plugin_1038(sp, use_stereo=True)
@@ -908,8 +911,8 @@ def test_1029_live_dsp_alignment_stock_trim_and_tfx(tmp_path: Path) -> None:
 
 def test_260b_scale_high_fps_pulls_midi_mute_and_multimono() -> None:
     """Verify 0x260B round-trip, high-FPS 50/59.94DF/60/120 start TC, +4% pulls, MIDI mute, and 0x2617 active."""
-    from ptxlib import decode_plugin_automation_value
-    from ptxlib.codec import format_timecode
+    from ptxlib.lowlevel import decode_plugin_automation_value
+    from ptxlib._core.codec import format_timecode
 
     # 1. High-FPS start timecode round-trip + 59.94 DF math + all three +4% pull codes
     for fps_lbl in ("50", "59.94 Drop", "60", "120"):
@@ -987,7 +990,7 @@ def test_surround_playlist_fade_boundary_compound_and_oom(tmp_path: Path) -> Non
 def test_units_timeline_diagnostics_and_wav_probe(tmp_path: Path) -> None:
     """Hardened units, BarBeat markers, WAV fmt-after-data, path-traversal guard, and chunk duplicate diff."""
     from ptxlib import PtxAudioFile, PtxBarBeat, PtxMarker, Ticks
-    from ptxlib.wav_probe import probe_wav_header
+    from ptxlib._core.audio_media import probe_wav_header
 
     assert parse_fps_code("29.97 non drop") == 3
     assert parse_fps_code("29.97 nondrop") == 3
@@ -1039,7 +1042,7 @@ def test_units_timeline_diagnostics_and_wav_probe(tmp_path: Path) -> None:
 
 def test_ergonomic_editor_builder_and_api_polish(tmp_path: Path) -> None:
     """Tick auto, send preservation, context warning/save_to, split+gain, missing WAV fail-fast, and to_spec."""
-    from ptxlib.models import PtxSessionSettings
+    from ptxlib._core.models import PtxSessionSettings
     from ptxlib.session import PtxSession as CanonicalSession
 
     # Canonical L5 PtxSession facade provides statically typed edit() and relink_check(); PtxNotFoundError has clean str()
@@ -1096,10 +1099,10 @@ def test_ergonomic_editor_builder_and_api_polish(tmp_path: Path) -> None:
 def test_high_fps_subpaths_to_spec_and_editor_atomicity(tmp_path: Path) -> None:
     """High-FPS frame scaling, stereo subpath bus rename, to_spec bar/plugin fidelity, post-save warn, atomic rollback."""
     from ptxlib import PtxBuffer
-    from ptxlib.patch_session import patch_session_settings_on_buffer
-    from ptxlib.stock_plugins import lookup_stock_plugin
-    from ptxlib.wav_probe import probe_audio_header
-    from ptxlib.writer_timing import compute_start_frames_204d
+    from ptxlib._patching.session import patch_session_settings_on_buffer
+    from ptxlib._core.stock_plugins import lookup_stock_plugin
+    from ptxlib._core.audio_media import probe_audio_header
+    from ptxlib._writing.timing import compute_start_frames_204d
 
     # 1. High-FPS non-zero frame scaling (60fps code=11 has scale=2 -> ff=30 maps to eff_ff=15)
     assert compute_start_frames_204d(11, "01:00:00:30") == (108015, 108015)
@@ -1155,16 +1158,16 @@ def test_high_fps_subpaths_to_spec_and_editor_atomicity(tmp_path: Path) -> None:
 
 def test_204d_session_length_powr_dither_and_high_fps_validation() -> None:
     """0x204D session_length/start_frames, POW-r Dither 8B payload, and high-FPS validation."""
-    from ptxlib import (
-        BarBeatLike,
-        create_blank_ptx_bytes,
-        parse_record_mode_code,
-        patch_session_settings,
+    from ptxlib import BarBeatLike, create_blank_ptx_bytes, parse_record_mode_code
+    from ptxlib.patches import patch_session_settings
+    from ptxlib._core.codec import decrypt_ptx
+    from ptxlib._core.stock_plugins import (
+        build_stock_plugin_1038,
+        decode_stock_binary_params,
+        lookup_stock_plugin,
     )
-    from ptxlib.codec import decrypt_ptx
-    from ptxlib.stock_plugins import build_stock_plugin_1038, decode_stock_binary_params, lookup_stock_plugin
-    from ptxlib.writer_chunks import patch_session_timecode_204d_decrypted
-    from ptxlib.writer_timing import compute_start_frames_204d, patch_204d_fps_in_buffer
+    from ptxlib._writing.chunks import patch_session_timecode_204d_decrypted
+    from ptxlib._writing.timing import compute_start_frames_204d, patch_204d_fps_in_buffer
 
     raw_tc = create_blank_ptx_bytes(fps_code=1, start_timecode="01:00:00:00", session_length="24:00:00:00")
     raw_len, _ = patch_session_settings(raw_tc, session_length="12:00:00:00")
@@ -1223,10 +1226,10 @@ def test_unc_ads_path_guards_indexless_ptx_and_multi_meter() -> None:
         rebuild_directory_0002,
         verify_directory_0002,
     )
-    from ptxlib._document import splice_nested
+    from ptxlib._patching.document import splice_nested
     from ptxlib.diagnostics import _is_safe_basename, _is_unc_or_network_path
-    from ptxlib.patch_timing import patch_timeline_transport_on_buffer
-    from ptxlib.writer_midi import serialize_midi_clip_2633
+    from ptxlib._patching.timing import patch_timeline_transport_on_buffer
+    from ptxlib._writing.midi import serialize_midi_clip_2633
 
     for unc in (r"\/192.0.2.1\share\a.wav", r"/\192.0.2.1\share\a.wav", r"/\?\UNC\192.0.2.1\share\a.wav"):
         assert _is_unc_or_network_path(unc) is True
@@ -1280,14 +1283,15 @@ def _build_rich_roundtrip_builder(tmp_path: Path) -> tuple[PtxSessionBuilder, Pa
 
 def test_builder_spec_roundtrip_bus_uuid_rename_and_clip_trim_trailer(tmp_path: Path) -> None:
     """Spec JSON round-trip, bus rename by UUID, atomic state rollback, and 0x2629 trim trailer."""
-    from ptxlib import PtxBuffer, patch_rename_bus, verify_directory_0002
-    from ptxlib.codec import find_subchunk_spans, splice_top_chunk
-    from ptxlib.patch_clip_ops import (
+    from ptxlib import PtxBuffer, verify_directory_0002
+    from ptxlib.patches import patch_rename_bus
+    from ptxlib._core.codec import find_subchunk_spans, splice_top_chunk
+    from ptxlib._patching.clip_ops import (
         patch_move_clip_on_buffer,
         patch_place_clip_on_buffer,
         patch_trim_clip_on_buffer,
     )
-    from ptxlib.patch_tracks import patch_track_states_on_buffer
+    from ptxlib._patching.tracks import patch_track_states_on_buffer
 
     b_ed, _wav = _build_rich_roundtrip_builder(tmp_path)
     assert b_ed.track("T1").name == "T1"
@@ -1387,12 +1391,10 @@ def test_editor_discard_cascade_loop_cap_and_donorless_folder_close(tmp_path: Pa
 
 def test_1028_bit_depth_interleaved_avid_trim_codec_and_high_fps_tc() -> None:
     """0x1028 bit_depth/interleaved offsets, unified Avid Trim codec, and high-FPS timecode."""
-    from ptxlib import (
-        create_blank_ptx_bytes,
-        decode_insert_parameters,
-        patch_session_settings,
-    )
-    from ptxlib.plugin_trim_reader import avid_trim_db_to_step
+    from ptxlib import create_blank_ptx_bytes
+    from ptxlib.lowlevel import decode_insert_parameters
+    from ptxlib.patches import patch_session_settings
+    from ptxlib._core.plugin_trim_reader import avid_trim_db_to_step
 
     for bd, ilv in ((16, False), (16, True), (24, False), (24, True), (32, False), (32, True)):
         s_fmt = PtxSession.from_bytes(create_blank_ptx_bytes(bit_depth=bd, is_interleaved=ilv))
@@ -1427,7 +1429,6 @@ def test_1028_bit_depth_interleaved_avid_trim_codec_and_high_fps_tc() -> None:
 def test_offline_track_order_preserves_audio_and_midi_wiring() -> None:
     """OfflinePtxWriteRequest.track_order preserves Audio (0x1015/0x1054) and MIDI (0x1058) wiring."""
     from ptxlib import (
-        AudioFileWriteSpec,
         OfflineAudioTrackRequest,
         OfflineClipSpec,
         OfflineNonAudioTrackRequest,
@@ -1435,6 +1436,7 @@ def test_offline_track_order_preserves_audio_and_midi_wiring() -> None:
         build_offline_ptx_bytes,
         create_blank_ptx_bytes,
     )
+    from ptxlib.lowlevel import AudioFileWriteSpec
 
     raw_blank = create_blank_ptx_bytes(sample_rate=48000)
     af0 = AudioFileWriteSpec("kick.wav", 48000, 1, 24, 48000, b"\x11" * 8, b"\x00" * 32, 0)
@@ -1468,8 +1470,8 @@ def test_offline_track_order_preserves_audio_and_midi_wiring() -> None:
 def test_loop_fades_playlist_rename_orphan_compaction_and_v4_trim(tmp_path: Path) -> None:
     """0x5A payload guard, loop/time-lock/fade-out, playlist rename, orphan compaction, and v4 0x2628 trim."""
     from ptxlib import PtxBuffer, PtxClipLoop, rebuild_directory_0002, verify_directory_0002
-    from ptxlib.codec import find_subchunk_spans
-    from ptxlib.patch_clip_ops import _apply_2629_trim
+    from ptxlib._core.codec import find_subchunk_spans
+    from ptxlib._patching.clip_ops import _apply_2629_trim
 
     wav = tmp_path / "loop_test.wav"
     _write_test_wav(wav, frames=48000, channels=1, sr=48000)
@@ -1546,10 +1548,11 @@ def test_protility_linear_scan_and_unsafe_local_path_blocking(tmp_path: Path) ->
     """Protility VC2! linear scan (no ReDoS) and UNC/ADS/device/non-ASCII path rejection."""
     import time
 
-    from ptxlib import OfflinePtxWriteRequest, PtxInsertRequest, patch_add_insert, write_offline_ptx_session
-    from ptxlib.codec import is_safe_basename, is_unsafe_local_path
-    from ptxlib.wav_probe import probe_aiff_header
-    from ptxlib.trim_codecs import patch_protility_vc2_xml, read_protility_vc2_xml
+    from ptxlib import OfflinePtxWriteRequest, PtxInsertRequest, write_offline_ptx_session
+    from ptxlib.patches import patch_add_insert
+    from ptxlib._core.codec import is_safe_basename, is_unsafe_local_path
+    from ptxlib._core.audio_media import probe_aiff_header
+    from ptxlib._core.trim_codecs import patch_protility_vc2_xml, read_protility_vc2_xml
 
     evil_xml = b"<root>" + b"<slotA>" * 15000
     t0 = time.monotonic()
@@ -1650,7 +1653,7 @@ def test_editor_start_frames_int_trackref_and_aifc_relink_safety(tmp_path: Path)
         relink_check,
         verify_directory_0002,
     )
-    from ptxlib.wav_probe import probe_audio_header
+    from ptxlib._core.audio_media import probe_audio_header
 
     b, raw, ptx_path = _build_unified_security_fixture(tmp_path)
     s = PtxBuffer.from_encrypted(raw).session
@@ -1703,19 +1706,18 @@ def test_patch_buffer_atomic_rollbacks_and_malformed_input_rejection(tmp_path: P
         format_key_signature,
         parse_note_number,
         parse_time_to_ticks,
-        patch_slot_a_trim_gains,
-        patch_track_volumes,
         rebuild_directory_0002,
         verify_directory_0002,
     )
-    from ptxlib._document import validate_decrypted_ptx_pair
-    from ptxlib.codec import decrypt_ptx
-    from ptxlib.patch_automation import patch_track_automation_on_buffer
-    from ptxlib.patch_routing import patch_track_user_delay_on_buffer
-    from ptxlib.patch_tracks import patch_deselect_all_tracks_on_buffer, patch_track_states_on_buffer
-    from ptxlib.plugin_trim import _patch_protility_1038, _patch_trackcontrol_1038
-    from ptxlib.units import build_sequential_meter_events
-    from ptxlib.wav_probe import probe_wav_header
+    from ptxlib.patches import patch_slot_a_trim_gains, patch_track_volumes
+    from ptxlib._patching.document import validate_decrypted_ptx_pair
+    from ptxlib._core.codec import decrypt_ptx
+    from ptxlib._patching.automation import patch_track_automation_on_buffer
+    from ptxlib._patching.routing import patch_track_user_delay_on_buffer
+    from ptxlib._patching.tracks import patch_deselect_all_tracks_on_buffer, patch_track_states_on_buffer
+    from ptxlib._patching.plugin_trim import _patch_protility_1038, _patch_trackcontrol_1038
+    from ptxlib._core.units import build_sequential_meter_events
+    from ptxlib._core.audio_media import probe_wav_header
 
     _b, raw, _ptx_path = _build_unified_security_fixture(tmp_path)
     buf_87 = PtxBuffer.from_encrypted(raw)
@@ -1761,15 +1763,17 @@ def test_patch_buffer_atomic_rollbacks_and_malformed_input_rejection(tmp_path: P
     ):
         with pytest.raises(PtxValidationError):
             bad_fn()
+    from ptxlib._writing.plugins import _aax_state_subchunk, _wrap_1038_inner
+
+    bad_tc = _wrap_1038_inner(
+        _aax_state_subchunk(b"DMGA", b"TrCt", b"RTST", b"elck", 0xFFFFFFFF, b"Complete Controls State", b"\x01\x01\x01\x01d_2dl \x00\x00" + b"\x00" * 8)
+        + _aax_state_subchunk(b"DMGA", b"TrCt", b"RTST", b"DGCT", 0, b"Plugin Chunk", b"ZIP \xff\xff\xff\xff")
+    )
     with pytest.raises(PtxCorruptFileError):
-        _patch_trackcontrol_1038(
-            b"\x5a\x00\x00" + struct.pack("<I", 61) + b"\x38\x10" + b"\x00\x00\x00\x00" + struct.pack("<I", 48)
-            + b"DMGATrCtRTST" + b"d_2dl \x00\x00" + b"\x00" * 8 + struct.pack(">I", 32) + b"\x00" * 16 + b"DGCTZIP " + b"\xff\xff\xff\xff",
-            -3.0, b"DMGATrCtRTST",
-        )
+        _patch_trackcontrol_1038(bad_tc, -3.0, b"DMGATrCtRTST")
+    bad_pr = _wrap_1038_inner(
+        _aax_state_subchunk(b"PrAu", b"PrTy", b"jccc", b"elck", 0xFFFFFFFF, b"Complete Controls State", b"\x01\x01\x01\x01d_GAIN\x00\x00" + b"\x00" * 8)
+        + _aax_state_subchunk(b"PrAu", b"PrTy", b"jccc", b"juce", 0, b"", b"VC2!" + struct.pack("<I", 8) + b"<badxml>")
+    )
     with pytest.raises(PtxCorruptFileError):
-        _patch_protility_1038(
-            b"\x5a\x00\x00" + struct.pack("<I", 76) + b"\x38\x10" + b"\x00\x00\x00\x00" + struct.pack("<I", 60)
-            + b"PrAuPrTyjccc" + b"d_GAIN\x00\x00" + b"\x00" * 8 + struct.pack(">I", 40) + b"\x00" * 16 + b"juce" + b"VC2!" + struct.pack("<I", 8) + b"<badxml>",
-            -3.0, b"PrAuPrTyjccc",
-        )
+        _patch_protility_1038(bad_pr, -3.0, b"PrAuPrTyjccc")

@@ -8,8 +8,6 @@ import struct
 import pytest
 
 from ptxlib import (
-    ZERO_TICKS,
-    AudioFileWriteSpec,
     OfflineAudioTrackRequest,
     OfflineFadeRequest,
     OfflineMarkerRequest,
@@ -18,9 +16,17 @@ from ptxlib import (
     PtxPatchBuilder,
     PtxSession,
     PtxValidationError,
+    write_offline_ptx_session,
+)
+from ptxlib.constants import ZERO_TICKS
+from ptxlib.lowlevel import (
+    AudioFileWriteSpec,
     decrypt_ptx,
     encrypt_ptx,
     generate_ptx_uuid,
+    validate_index_0002,
+)
+from ptxlib.patches import (
     patch_add_fade,
     patch_add_marker,
     patch_clip_attributes,
@@ -28,8 +34,6 @@ from ptxlib import (
     patch_rename_tracks,
     patch_session_settings,
     patch_track_states,
-    validate_index_0002,
-    write_offline_ptx_session,
 )
 from ptxlib.lowlevel import (
     build_instrument_mixer_strip_2621,
@@ -46,13 +50,8 @@ from ptxlib.lowlevel import (
     serialize_placement_104f,
     serialize_playlist_1014,
 )
-from ptxlib.codec import find_zchunk_offset
-from ptxlib.writer_primitives import (
-    PtxIndex0002,
-    PtxIndexEntry,
-    PtxIndexOccurrence,
-    PtxIndexPathStep,
-)
+from ptxlib._core.codec import find_zchunk_offset
+from ptxlib._writing.primitives import PtxIndex0002, PtxIndexEntry, PtxIndexOccurrence, PtxIndexPathStep
 from test_ptx_extended_capabilities import _build_blank_modern_ptx
 
 

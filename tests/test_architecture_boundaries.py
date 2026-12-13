@@ -1,4 +1,4 @@
-"""Architectural boundary, zero-dependency, layer, and function-size guard tests for ``ptxlib``."""
+"""Architectural boundary, zero-dependency, layer, private-import, and function-size guard tests for ``ptxlib``."""
 
 from __future__ import annotations
 
@@ -13,21 +13,127 @@ MAX_FUNCTION_LINES = 80
 MAX_INTERNAL_FUNCTION_PARAMS = 9
 
 LAYER_RANK: dict[str, int] = {
-    "_version": 0, "models": 0,
-    "wav_probe": 1, "bwf_media": 1, "codec": 1, "units": 1, "writer_primitives": 1, "stock_plugins": 1,
-    "trim_codecs": 1, "plugin_trim_reader": 1, "aax_catalog": 1, "tfx_presets": 1,
-    "plugin_controls": 1, "_graph_html_template": 1,
-    "timeline": 2, "arrangement": 2, "queries": 2, "graph_export": 2, "graph_html": 2,
-    "plugin_decoders": 2, "parser_mixer": 2, "parser_timeline": 2, "legacy_parser": 2, "parser": 2,
-    "writer_timing": 2, "writer_skeleton": 2, "writer_chunks": 2, "writer_blueprints": 2,
-    "writer_index": 2, "writer_plugins": 2, "writer_midi": 2, "writer_specs": 2,
-    "writer_media_mutations": 2, "writer_track_mutations": 2,
-    "_document": 3, "lowlevel": 3, "plugin_trim": 3, "patcher": 3, "patch_tracks": 3,
-    "patch_clips": 3, "patch_clip_ops": 3, "patch_session": 3, "patch_routing": 3,
-    "patch_timing": 3, "patch_automation": 3, "patch_midi": 3, "patch_inserts": 3, "patch_media": 3,
-    "patch_builder": 4, "writer": 4, "editor": 4, "builder": 4, "diagnostics": 4,
-    "session": 5, "cli": 5, "__init__": 5,
+    # L0 (rank 0): Package metadata & pure domain models / protocols / exceptions
+    "_version": 0,
+    "_core.__init__": 0,
+    "_core.models": 0,
+    # L1 (rank 1): Binary codecs, safe I/O, units, audio media, plugin/preset specs
+    "_core.io": 1,
+    "_core.codec": 1,
+    "_core.units": 1,
+    "_core.audio_media": 1,
+    "_core.stock_plugins": 1,
+    "_core.plugin_controls": 1,
+    "_core.trim_codecs": 1,
+    "_core.plugin_trim_reader": 1,
+    "_core.aax_catalog": 1,
+    "_core.tfx_presets": 1,
+    "_core.graph_html_template": 1,
+    # L2R (rank 2): Read-only parsing, timeline, arrangement, queries, relink, routing graphs
+    "_parsing.__init__": 2,
+    "_parsing.timeline": 2,
+    "_parsing.arrangement": 2,
+    "_parsing.queries": 2,
+    "_parsing.relink": 2,
+    "_parsing.graph_export": 2,
+    "_parsing.graph_html": 2,
+    "_parsing.plugin_decoders": 2,
+    "_parsing.parser_mixer": 2,
+    "_parsing.parser_timeline": 2,
+    "_parsing.legacy_parser": 2,
+    "_parsing.parser": 2,
+    # L2W (rank 3): Binary chunk serializers, blueprints, 0x0002 index, table mutators
+    "_writing.__init__": 3,
+    "_writing.primitives": 3,
+    "_writing.timing": 3,
+    "_writing.chunks": 3,
+    "_writing.blueprints": 3,
+    "_writing.index": 3,
+    "_writing.plugins": 3,
+    "_writing.midi": 3,
+    "_writing.skeleton": 3,
+    "_writing.media_mutations": 3,
+    "_writing.track_mutations": 3,
+    "_writing.specs": 3,
+    # L3 (rank 4): Validated buffer patchers & track lifecycle kernel
+    "_patching.__init__": 4,
+    "_patching.document": 4,
+    "_patching.audio_lanes": 4,
+    "_patching.tracks": 4,
+    "_patching.groups": 4,
+    "_patching.layout": 4,
+    "_patching.routing": 4,
+    "_patching.clips": 4,
+    "_patching.clip_ops": 4,
+    "_patching.session": 4,
+    "_patching.timing": 4,
+    "_patching.automation": 4,
+    "_patching.midi": 4,
+    "_patching.inserts": 4,
+    "_patching.media": 4,
+    "_patching.plugin_trim": 4,
+    # L4 (rank 5): High-level orchestration workflows
+    "patch_builder": 5,
+    "writer": 5,
+    "editor": 5,
+    "builder": 5,
+    "diagnostics": 5,
+    # L5 (rank 6): Curated public facades & CLI
+    "session": 6,
+    "constants": 6,
+    "patches": 6,
+    "lowlevel": 6,
+    "cli": 6,
+    "__init__": 6,
 }
+
+
+def _resolve_module_key(candidate: str) -> str | None:
+    if candidate in LAYER_RANK:
+        return candidate
+    if f"{candidate}.__init__" in LAYER_RANK:
+        return f"{candidate}.__init__"
+    return None
+
+
+def _resolve_import_targets(mod: str, node: ast.AST) -> list[str]:
+    pkg_parts = mod.split(".")[:-1]
+    targets: list[str] = []
+    if isinstance(node, ast.Import):
+        for alias in node.names:
+            if alias.name.startswith("ptxlib."):
+                resolved = _resolve_module_key(alias.name[len("ptxlib.") :])
+                if resolved is not None:
+                    targets.append(resolved)
+    elif isinstance(node, ast.ImportFrom) and node.level > 0:
+        up = node.level - 1
+        assert up <= len(pkg_parts), f"Relative import escapes ptxlib in {mod} at line {node.lineno}"
+        base_parts = pkg_parts[: len(pkg_parts) - up] if up else list(pkg_parts)
+        if node.module:
+            cand = ".".join([*base_parts, *node.module.split(".")])
+            resolved = _resolve_module_key(cand)
+            if resolved is not None:
+                targets.append(resolved)
+            for alias in node.names:
+                sub = _resolve_module_key(f"{cand}.{alias.name}")
+                if sub is not None:
+                    targets.append(sub)
+        else:
+            for alias in node.names:
+                cand = ".".join([*base_parts, alias.name])
+                resolved = _resolve_module_key(cand)
+                if resolved is not None:
+                    targets.append(resolved)
+    elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module and node.module.startswith("ptxlib."):
+        cand = node.module[len("ptxlib.") :]
+        resolved = _resolve_module_key(cand)
+        if resolved is not None:
+            targets.append(resolved)
+        for alias in node.names:
+            sub = _resolve_module_key(f"{cand}.{alias.name}")
+            if sub is not None:
+                targets.append(sub)
+    return targets
 
 
 def test_ptxlib_is_pure_stdlib_zero_dependencies() -> None:
@@ -51,10 +157,12 @@ def test_ptxlib_is_pure_stdlib_zero_dependencies() -> None:
 
 
 def test_ptxlib_layer_boundaries_and_acyclic_imports() -> None:
-    """Enforce L0..L5 layering and acyclicity across all ptxlib modules."""
+    """Enforce 7-tier L0..L5 layering and strict acyclicity across all ptxlib modules."""
     actual = {".".join(p.relative_to(PKG_DIR).with_suffix("").parts) for p in PKG_DIR.rglob("*.py")}
     unclassified = sorted(actual - set(LAYER_RANK))
+    stale = sorted(set(LAYER_RANK) - actual)
     assert not unclassified, f"Unclassified ptxlib modules: {unclassified}"
+    assert not stale, f"Stale entries in LAYER_RANK: {stale}"
 
     adj: dict[str, set[str]] = defaultdict(set)
     violations: list[str] = []
@@ -63,28 +171,18 @@ def test_ptxlib_layer_boundaries_and_acyclic_imports() -> None:
         src_rank = LAYER_RANK[mod]
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         for node in ast.walk(tree):
-            targets: list[str] = []
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    if alias.name.startswith("ptxlib."):
-                        targets.append(alias.name.split(".")[1])
-            elif isinstance(node, ast.ImportFrom) and node.level > 0:
-                if node.module:
-                    targets.append(node.module.split(".", 1)[0])
-                else:
-                    targets.extend(a.name for a in node.names if a.name in LAYER_RANK)
-            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module and node.module.startswith("ptxlib."):
-                targets.append(node.module.split(".")[1])
-            for target in targets:
-                if target in LAYER_RANK:
-                    if target != mod:
-                        adj[mod].add(target)
-                    if LAYER_RANK[target] > src_rank:
-                        violations.append(f"{mod}.py (L{src_rank}) -> .{target} (L{LAYER_RANK[target]}) at line {node.lineno}")
+            for target in _resolve_import_targets(mod, node):
+                if target != mod:
+                    adj[mod].add(target)
+                if LAYER_RANK[target] > src_rank:
+                    violations.append(
+                        f"{mod} (rank {src_rank}) -> {target} (rank {LAYER_RANK[target]}) at line {getattr(node, 'lineno', 0)}"
+                    )
     assert not violations, "Layer boundary violations:\n" + "\n".join(violations)
 
-    # DFS cycle check
+    # DFS cycle check across full resolved module graph
     state: dict[str, int] = {}
+
     def _dfs(u: str) -> None:
         state[u] = 1
         for v in sorted(adj.get(u, ())):
@@ -96,6 +194,36 @@ def test_ptxlib_layer_boundaries_and_acyclic_imports() -> None:
     for mod in sorted(LAYER_RANK):
         if state.get(mod, 0) == 0:
             _dfs(mod)
+
+
+def test_no_cross_module_private_imports() -> None:
+    """No module in src/ptxlib may import ``_``-prefixed symbols from another module."""
+    violations: list[str] = []
+    for path in sorted(PKG_DIR.rglob("*.py")):
+        mod = ".".join(path.relative_to(PKG_DIR).with_suffix("").parts)
+        pkg_parts = mod.split(".")[:-1]
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.ImportFrom):
+                continue
+            is_internal = node.level > 0 or (node.module is not None and node.module.startswith("ptxlib"))
+            if not is_internal:
+                continue
+            if node.module == "_version":
+                continue
+            up = max(0, node.level - 1)
+            base_parts = pkg_parts[: len(pkg_parts) - up] if (node.level > 0 and up) else (list(pkg_parts) if node.level > 0 else [])
+            for alias in node.names:
+                if not alias.name.startswith("_") or alias.name == "__version__":
+                    continue
+                cand_parts = [*base_parts, *(node.module.split(".") if node.module else ()), alias.name]
+                if not node.level and cand_parts and cand_parts[0] == "ptxlib":
+                    cand_parts = cand_parts[1:]
+                if _resolve_module_key(".".join(cand_parts)) is not None:
+                    continue
+                violations.append(f"{rel}:{node.lineno} imports private symbol {alias.name!r} from {node.module or '.'!r}")
+    assert not violations, "Cross-module private symbol imports:\n" + "\n".join(violations)
 
 
 def test_function_size_and_internal_parameter_limits() -> None:
@@ -124,10 +252,18 @@ def test_function_size_and_internal_parameter_limits() -> None:
 
 
 def test_all_exports_sorted_and_resolvable() -> None:
-    """Verify ptxlib.__all__ is strictly sorted and every exported symbol resolves."""
+    """Verify __all__ is strictly sorted, unique, and resolvable on all four public facades."""
     import ptxlib
+    import ptxlib.constants
+    import ptxlib.lowlevel
+    import ptxlib.patches
 
-    assert ptxlib.__all__ == sorted(ptxlib.__all__)
-    assert len(ptxlib.__all__) == len(set(ptxlib.__all__))
-    for name in ptxlib.__all__:
-        assert hasattr(ptxlib, name), f"Missing export in ptxlib: {name}"
+    for mod in (ptxlib, ptxlib.constants, ptxlib.patches, ptxlib.lowlevel):
+        exports = mod.__all__
+        assert exports == sorted(exports), f"{mod.__name__}.__all__ is not strictly sorted"
+        assert len(exports) == len(set(exports)), f"{mod.__name__}.__all__ contains duplicates"
+        for name in exports:
+            assert hasattr(mod, name), f"Missing export in {mod.__name__}: {name}"
+
+    assert ptxlib.PtxBuffer is ptxlib.lowlevel.PtxBuffer
+    assert ptxlib.__version__ == "0.3.0"

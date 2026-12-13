@@ -20,18 +20,18 @@ from ptxlib import (
     export_routing_graphml,
     export_routing_json,
     export_routing_mermaid,
-    patch_clone_insert,
     verify_directory_0002,
 )
-from ptxlib._document import find_insert_slot_span
-from ptxlib.codec import find_subchunk_spans
-from ptxlib.patch_inserts import (
+from ptxlib.patches import patch_clone_insert
+from ptxlib._patching.document import find_insert_slot_span
+from ptxlib._core.codec import find_subchunk_spans
+from ptxlib._patching.inserts import (
     _clear_slot_automation_bytes,
     _replace_slot_sidechain_bytes,
     patch_clone_insert_on_buffer,
     patch_insert_sidechain_on_buffer,
 )
-from ptxlib.writer_primitives import build_zchunk
+from ptxlib._writing.primitives import build_zchunk
 
 
 def _build_multi_stage_session() -> PtxSession:

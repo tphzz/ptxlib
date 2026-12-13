@@ -16,13 +16,13 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace as dc_replace
 import math
 from pathlib import Path
-from typing import Any, ClassVar, Literal, Self
+from typing import Any, Literal, Self
 import warnings
 
-from ._document import UNSET as _UNSET, PtxBuffer
-from .aax_catalog import AaxPluginCatalog, AaxPluginVariant
-from .codec import atomic_write_bytes, read_file_bounded
-from .models import (
+from ._patching.document import UNSET as _UNSET, PtxBuffer, get_default_session_cls
+from ._core.aax_catalog import AaxPluginCatalog, AaxPluginVariant
+from ._core.io import atomic_write_bytes, read_file_bounded
+from ._core.models import (
     FPS_CODE_MAP,
     FPS_EXACT_RATIOS,
     RC_BASE_MAP,
@@ -47,12 +47,12 @@ from .models import (
     PtxValidationError,
     TrackRef,
 )
-from .parser import PtxSession
+from ._parsing.parser import ParsedPtxSession
 from .patch_builder import PtxPatchBuilder
-from .stock_plugins import StockPluginSpec
-from .tfx_presets import AaxPresetLibrary, TfxPreset
-from .timeline import PtxTimeline, TimelineOverrideProxy
-from .units import (
+from ._core.stock_plugins import StockPluginSpec
+from ._core.tfx_presets import AaxPresetLibrary, TfxPreset
+from ._parsing.timeline import PtxTimeline, TimelineOverrideProxy
+from ._core.units import (
     ColorSpec,
     FpsSpec,
     KeySpec,
@@ -60,9 +60,6 @@ from .units import (
     PullSpec,
     SlotSpec,
     TimeSpec,
-    _parse_tc_parts,
-    _tc_parts_to_frames,
-    _timecode_to_seconds,
     build_sequential_meter_events,
     normalize_timebase,
     parse_color_index,
@@ -70,8 +67,11 @@ from .units import (
     parse_key_signature,
     parse_note_number,
     parse_pull_code,
+    parse_tc_parts,
     parse_time_to_samples,
     parse_time_to_ticks,
+    tc_parts_to_frames,
+    timecode_to_seconds,
 )
 
 
@@ -410,8 +410,7 @@ class TrackEditor:
 
     def clear_input(self) -> TrackEditor:
         """Clear this track's assigned input path to ``No Input``."""
-        self._ed._builder.clear_track_inputs([self.name])
-        return self
+        return self.set_input(None)
 
     def set_output(
         self,
@@ -435,10 +434,8 @@ class TrackEditor:
         return self
 
     def set_folder(self, folder: TrackEditor | str | None) -> TrackEditor:
-        """Move this track into *folder* (or top-level when ``None``)."""
-        fname = folder.name if isinstance(folder, TrackEditor) else folder
-        self._ed._builder.set_track_folder(self.name, fname)
-        self._ed._track_folders[self.name.lower()] = fname
+        """Move this track into *folder* (or top-level when ``None``), maintaining folder contiguity."""
+        self._ed.move_track(self.name, folder=folder)
         return self
 
     def move_before(self, anchor: TrackEditor | TrackRef) -> TrackEditor:
@@ -563,7 +560,7 @@ class TrackEditor:
         source_track: TrackRef,
         source_slot: SlotSpec,
         *,
-        source_session: PtxSession | PtxBuffer | None = None,
+        source_session: ParsedPtxSession | PtxBuffer | None = None,
         copy_sidechain: bool = True,
         sidechain_bus: BusHandle | str | None = None,
         copy_automation: bool = False,
@@ -574,7 +571,7 @@ class TrackEditor:
         src_buf: PtxBuffer | None = None
         if isinstance(source_session, PtxBuffer):
             src_buf = source_session
-        elif isinstance(source_session, PtxSession):
+        elif isinstance(source_session, ParsedPtxSession):
             src_buf = PtxBuffer(
                 bytearray(source_session.decrypted), source_session.info.xor_delta, source_session._k0,
                 session=source_session,
@@ -748,6 +745,27 @@ class TrackEditor:
         """Return a fluent :class:`ClipEditor` handle for the clip placement at *position*."""
         return ClipEditor(self, self._ed._to_samples(position))
 
+    def set_slot_a_trim(
+        self,
+        gain_db: float,
+        *,
+        activate_if_inactive: bool = True,
+        unbypass_if_bypassed: bool = False,
+        allow_auto_insert: bool = True,
+        preferred_plugin_id: str = "auto",
+        allow_donorless_synthesis: bool = False,
+    ) -> TrackEditor:
+        """Patch (or auto-insert into empty Slot A) a validated Slot A Trim plugin gain on this track."""
+        self._ed._builder.set_slot_a_trim_gains(
+            {self.name: gain_db},
+            activate_if_inactive=activate_if_inactive,
+            unbypass_if_bypassed=unbypass_if_bypassed,
+            allow_auto_insert=allow_auto_insert,
+            preferred_plugin_id=preferred_plugin_id,
+            allow_donorless_synthesis=allow_donorless_synthesis,
+        )
+        return self
+
     def import_audio(
         self,
         audio_path: str | Path,
@@ -779,12 +797,9 @@ class TrackEditor:
 class PtxSessionEditor:
     """Transactional fluent editor over an existing Pro Tools ``.ptx`` / ``.ptxt`` session."""
 
-    _session_cls: ClassVar[type[PtxSession]] = PtxSession
-    _patch_builder_cls: ClassVar[type[PtxPatchBuilder]] = PtxPatchBuilder
-
     def __init__(
         self,
-        session: PtxSession,
+        session: ParsedPtxSession,
         raw_bytes: bytes | None = None,
         *,
         save_to: str | Path | None = None,
@@ -807,33 +822,32 @@ class PtxSessionEditor:
         self._track_folders: dict[str, str | None] = {t.name.lower(): t.parent_folder_name for t in session.tracks}
         self._saved_step_count = 0
         if raw_bytes is not None:
-            self._builder = self._patch_builder_cls.from_bytes(raw_bytes)
+            self._builder = PtxPatchBuilder.from_bytes(raw_bytes)
         else:
-            buf_cls = self._patch_builder_cls._buffer_cls
-            buf = buf_cls(
+            buf = PtxBuffer(
                 bytearray(session.decrypted),
                 session.info.xor_delta,
                 session._k0,
                 session=session,
                 session_cls=type(session),
             )
-            self._builder = self._patch_builder_cls.from_buffer(buf)
+            self._builder = PtxPatchBuilder.from_buffer(buf)
 
     @property
-    def session(self) -> PtxSession:
-        """Return the base parsed :class:`PtxSession` opened by this editor."""
+    def session(self) -> ParsedPtxSession:
+        """Return the base parsed session opened by this editor."""
         return self._session
 
     @classmethod
     def from_session(
         cls,
-        session: PtxSession,
+        session: ParsedPtxSession,
         *,
         save_to: str | Path | None = None,
         catalog: AaxPluginCatalog | None = None,
         preset_library: AaxPresetLibrary | None = None,
     ) -> Self:
-        """Construct an editor directly from a parsed :class:`PtxSession` (zero re-encryption)."""
+        """Construct an editor directly from a parsed session (zero re-encryption)."""
         return cls(session, save_to=save_to, catalog=catalog, preset_library=preset_library)
 
     @classmethod
@@ -848,7 +862,7 @@ class PtxSessionEditor:
         """Open a ``.ptx``/``.ptxt`` file on disk directly into a transactional editor (single decrypt/parse)."""
         raw = read_file_bounded(path, label=".ptx file")
         return cls(
-            cls._session_cls.from_bytes(raw, file_path=str(path)),
+            get_default_session_cls().from_bytes(raw, file_path=str(path)),
             save_to=save_to,
             catalog=catalog,
             preset_library=preset_library,
@@ -941,7 +955,7 @@ class PtxSessionEditor:
             if tc:
                 try:
                     self._start_seconds_override = round(
-                        _timecode_to_seconds(tc, FPS_CODE_MAP[self._fps_code_override][0], start_seconds=0.0), 6,
+                        timecode_to_seconds(tc, FPS_CODE_MAP[self._fps_code_override][0], start_seconds=0.0), 6,
                     )
                 except PtxValidationError:
                     self._start_seconds_override = self._session.info.start_seconds or 0.0
@@ -990,8 +1004,8 @@ class PtxSessionEditor:
             if tc:
                 ratio = FPS_EXACT_RATIOS[self._fps_code_override]
                 try:
-                    hh, mm, ss, ff, _ = _parse_tc_parts(tc, ratio[2], is_drop=ratio[3], is_duration=False)
-                    return _tc_parts_to_frames(hh, mm, ss, ff, ratio[2], is_drop=ratio[3], is_duration=False)
+                    hh, mm, ss, ff, _ = parse_tc_parts(tc, ratio[2], is_drop=ratio[3], is_duration=False)
+                    return tc_parts_to_frames(hh, mm, ss, ff, ratio[2], is_drop=ratio[3], is_duration=False)
                 except PtxValidationError:
                     return None
             return None
@@ -1342,6 +1356,266 @@ class PtxSessionEditor:
         _emit(None)
         if len(rebuilt) == len(self._track_names):
             self._track_names = rebuilt
+
+    def _sync_editor_add(
+        self,
+        name: str,
+        track_type: str,
+        *,
+        before_nm: str | None,
+        after_nm: str | None,
+        folder_nm: str | None,
+        folder_position: Literal["start", "end"],
+    ) -> None:
+        siblings: dict[str | None, list[str]] = {}
+        parent_of: dict[str, str | None] = {}
+        for nm in self._track_names:
+            raw_p = self._track_folders.get(nm.lower())
+            p_key = raw_p.lower() if raw_p else None
+            parent_of[nm.lower()] = p_key
+            siblings.setdefault(p_key, []).append(nm)
+        anc_nm = before_nm if before_nm is not None else after_nm
+        if anc_nm is not None and anc_nm.lower() in parent_of:
+            dest_p = parent_of[anc_nm.lower()]
+            dlist = siblings.setdefault(dest_p, [])
+            pos = next(i for i, n in enumerate(dlist) if n.lower() == anc_nm.lower())
+            dlist.insert(pos if before_nm is not None else pos + 1, name)
+            dest_canon = next((n for n in self._track_names if n.lower() == dest_p), None) if dest_p else None
+        else:
+            dest_p = folder_nm.lower() if folder_nm else None
+            dlist = siblings.setdefault(dest_p, [])
+            dlist.insert(0, name) if folder_position == "start" else dlist.append(name)
+            dest_canon = folder_nm
+        rebuilt: list[str] = []
+
+        def _emit(p_key: str | None) -> None:
+            for nm in siblings.get(p_key, ()):
+                rebuilt.append(nm)
+                _emit(nm.lower())
+
+        _emit(None)
+        if len(rebuilt) == len(self._track_names) + 1:
+            self._track_names = rebuilt
+        else:
+            self._track_names.append(name)
+        self._track_folders[name.lower()] = dest_canon
+        self._track_timebases[name.lower()] = "Ticks" if track_type in ("Midi", "Instrument") else "Samples"
+
+    def add_track(
+        self,
+        name: str,
+        *,
+        track_type: str = "Audio",
+        format: str | None = None,
+        channels: int | None = None,
+        output: BusHandle | str | None = None,
+        folder: TrackEditor | TrackRef | None = None,
+        before: TrackEditor | TrackRef | None = None,
+        after: TrackEditor | TrackRef | None = None,
+        at_index: int | None = None,
+        folder_position: Literal["start", "end"] = "end",
+        color: ColorSpec | None = None,
+        is_folder_open: bool = True,
+    ) -> TrackEditor:
+        """Add a new track of any of the 8 Pro Tools types and return a chainable :class:`TrackEditor`."""
+        if not name or not name.strip() or "\x00" in name:
+            raise PtxValidationError("Track name must not be empty")
+        cleaned = name
+        if before is not None and after is not None:
+            raise PtxValidationError("Specify either before or after, not both")
+        before_nm = self._resolve_editor_track_name(before) if before is not None else None
+        after_nm = self._resolve_editor_track_name(after) if after is not None else None
+        if at_index is not None:
+            if isinstance(at_index, bool) or not isinstance(at_index, int) or not (0 <= at_index <= len(self._track_names)):
+                raise PtxValidationError(f"at_index {at_index!r} out of range (0..{len(self._track_names)})")
+            if before_nm is None and after_nm is None and at_index < len(self._track_names):
+                before_nm = self._track_names[at_index]
+        folder_nm = (
+            (self._resolve_editor_track_name(folder) or (folder.name if isinstance(folder, TrackEditor) else str(folder)))
+            if folder is not None
+            else None
+        )
+        raw_before = before_nm if before_nm is not None else (before.name if isinstance(before, TrackEditor) else before)
+        raw_after = after_nm if after_nm is not None else (after.name if isinstance(after, TrackEditor) else after)
+        item: dict[str, Any] = {
+            "track_name": cleaned,
+            "track_type": track_type,
+            "channels": channels,
+            "track_format": format,
+            "output_bus_name": _bus_name(output),
+            "color_index": parse_color_index(color) if color is not None else 0xFFFE,
+            "is_folder_open": is_folder_open,
+            "parent_folder_name": folder_nm,
+            "insert_before": raw_before if isinstance(raw_before, str) else None,
+            "insert_after": raw_after if isinstance(raw_after, str) else None,
+            "folder_position": folder_position,
+        }
+        self._builder.add_tracks([item])
+        self._sync_editor_add(
+            cleaned, track_type,
+            before_nm=before_nm, after_nm=after_nm, folder_nm=folder_nm, folder_position=folder_position,
+        )
+        return TrackEditor(self, cleaned)
+
+    def add_audio_track(
+        self,
+        name: str,
+        *,
+        format: str | None = None,
+        channels: int | None = None,
+        output: BusHandle | str | None = None,
+        folder: TrackEditor | TrackRef | None = None,
+        before: TrackEditor | TrackRef | None = None,
+        after: TrackEditor | TrackRef | None = None,
+        at_index: int | None = None,
+        folder_position: Literal["start", "end"] = "end",
+        color: ColorSpec | None = None,
+    ) -> TrackEditor:
+        """Add a new Audio track and return its chainable :class:`TrackEditor`."""
+        eff_fmt = "Stereo" if (format is None and channels is None) else format
+        return self.add_track(
+            name, track_type="Audio", format=eff_fmt, channels=channels, output=output,
+            folder=folder, before=before, after=after, at_index=at_index,
+            folder_position=folder_position, color=color,
+        )
+
+    def add_aux_track(
+        self,
+        name: str,
+        *,
+        format: str | None = None,
+        channels: int | None = None,
+        output: BusHandle | str | None = None,
+        folder: TrackEditor | TrackRef | None = None,
+        before: TrackEditor | TrackRef | None = None,
+        after: TrackEditor | TrackRef | None = None,
+        at_index: int | None = None,
+        folder_position: Literal["start", "end"] = "end",
+        color: ColorSpec | None = None,
+    ) -> TrackEditor:
+        """Add a new Aux Input track and return its chainable :class:`TrackEditor`."""
+        eff_fmt = "Stereo" if (format is None and channels is None) else format
+        return self.add_track(
+            name, track_type="Aux", format=eff_fmt, channels=channels, output=output,
+            folder=folder, before=before, after=after, at_index=at_index,
+            folder_position=folder_position, color=color,
+        )
+
+    def add_routing_folder(
+        self,
+        name: str,
+        *,
+        format: str | None = None,
+        channels: int | None = None,
+        output: BusHandle | str | None = None,
+        folder: TrackEditor | TrackRef | None = None,
+        before: TrackEditor | TrackRef | None = None,
+        after: TrackEditor | TrackRef | None = None,
+        at_index: int | None = None,
+        folder_position: Literal["start", "end"] = "end",
+        color: ColorSpec | None = None,
+        is_folder_open: bool = True,
+    ) -> TrackEditor:
+        """Add a new Routing Folder track and return its chainable :class:`TrackEditor`."""
+        eff_fmt = "Stereo" if (format is None and channels is None) else format
+        return self.add_track(
+            name, track_type="RoutingFolder", format=eff_fmt, channels=channels, output=output,
+            folder=folder, before=before, after=after, at_index=at_index,
+            folder_position=folder_position, color=color, is_folder_open=is_folder_open,
+        )
+
+    def add_basic_folder(
+        self,
+        name: str,
+        *,
+        folder: TrackEditor | TrackRef | None = None,
+        before: TrackEditor | TrackRef | None = None,
+        after: TrackEditor | TrackRef | None = None,
+        at_index: int | None = None,
+        folder_position: Literal["start", "end"] = "end",
+        color: ColorSpec | None = None,
+        is_folder_open: bool = True,
+    ) -> TrackEditor:
+        """Add a new Basic Folder track and return its chainable :class:`TrackEditor`."""
+        return self.add_track(
+            name, track_type="BasicFolder", folder=folder, before=before, after=after,
+            at_index=at_index, folder_position=folder_position, color=color, is_folder_open=is_folder_open,
+        )
+
+    def add_midi_track(
+        self,
+        name: str,
+        *,
+        folder: TrackEditor | TrackRef | None = None,
+        before: TrackEditor | TrackRef | None = None,
+        after: TrackEditor | TrackRef | None = None,
+        at_index: int | None = None,
+        folder_position: Literal["start", "end"] = "end",
+        color: ColorSpec | None = None,
+    ) -> TrackEditor:
+        """Add a new MIDI track and return its chainable :class:`TrackEditor`."""
+        return self.add_track(
+            name, track_type="Midi", folder=folder, before=before, after=after,
+            at_index=at_index, folder_position=folder_position, color=color,
+        )
+
+    def add_instrument_track(
+        self,
+        name: str,
+        *,
+        format: str | None = None,
+        channels: int | None = None,
+        output: BusHandle | str | None = None,
+        folder: TrackEditor | TrackRef | None = None,
+        before: TrackEditor | TrackRef | None = None,
+        after: TrackEditor | TrackRef | None = None,
+        at_index: int | None = None,
+        folder_position: Literal["start", "end"] = "end",
+        color: ColorSpec | None = None,
+    ) -> TrackEditor:
+        """Add a new Instrument track and return its chainable :class:`TrackEditor`."""
+        eff_fmt = "Stereo" if (format is None and channels is None) else format
+        return self.add_track(
+            name, track_type="Instrument", format=eff_fmt, channels=channels, output=output,
+            folder=folder, before=before, after=after, at_index=at_index,
+            folder_position=folder_position, color=color,
+        )
+
+    def add_vca_track(
+        self,
+        name: str,
+        *,
+        folder: TrackEditor | TrackRef | None = None,
+        before: TrackEditor | TrackRef | None = None,
+        after: TrackEditor | TrackRef | None = None,
+        at_index: int | None = None,
+        folder_position: Literal["start", "end"] = "end",
+        color: ColorSpec | None = None,
+    ) -> TrackEditor:
+        """Add a new VCA Master track and return its chainable :class:`TrackEditor`."""
+        return self.add_track(
+            name, track_type="Vca", folder=folder, before=before, after=after,
+            at_index=at_index, folder_position=folder_position, color=color,
+        )
+
+    def add_master_track(
+        self,
+        name: str = "Master",
+        *,
+        format: str | None = None,
+        channels: int | None = None,
+        output: BusHandle | str | None = None,
+        before: TrackEditor | TrackRef | None = None,
+        after: TrackEditor | TrackRef | None = None,
+        at_index: int | None = None,
+        color: ColorSpec | None = None,
+    ) -> TrackEditor:
+        """Add a new Master Fader track and return its chainable :class:`TrackEditor`."""
+        eff_fmt = "Stereo" if (format is None and channels is None) else format
+        return self.add_track(
+            name, track_type="Master", format=eff_fmt, channels=channels, output=output,
+            before=before, after=after, at_index=at_index, color=color,
+        )
 
     def move_track(
         self,

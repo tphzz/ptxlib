@@ -8,15 +8,12 @@ import zlib
 
 import pytest
 
-from ptxlib import (
-    PtxSession,
-    encrypt_ptx,
-    patch_slot_a_trim_gains,
-    validate_index_0002,
-)
-from ptxlib.codec import decrypt_ptx, find_subchunks, iter_top_chunks
-from ptxlib.models import PTX_MAGIC, PtxPluginInfo
-from ptxlib.plugin_trim import avid_trim_db_to_step, avid_trim_step_to_db, inspect_slot_a_trim
+from ptxlib import PtxSession
+from ptxlib.lowlevel import encrypt_ptx, validate_index_0002
+from ptxlib.patches import patch_slot_a_trim_gains
+from ptxlib._core.codec import decrypt_ptx, find_subchunks, iter_top_chunks
+from ptxlib._core.models import PTX_MAGIC, PtxPluginInfo
+from ptxlib._patching.plugin_trim import avid_trim_db_to_step, avid_trim_step_to_db, inspect_slot_a_trim
 from test_ptx_core import (
     _mixer_track_261e,
     _mixer_vca_261f,
@@ -475,7 +472,7 @@ def test_donorless_slot_a_trim_synthesis_mono_and_stereo_roundtrip(
     dec, xd = decrypt_ptx(raw)
     c1018 = next(c for c in iter_top_chunks(dec) if c.tag == 0x1018)
     empty_1018 = _zchunk(0x1018, struct.pack("<I", 0), ver=1)
-    from ptxlib.codec import shift_index_0002
+    from ptxlib._core.codec import shift_index_0002
 
     buf = bytearray(dec)
     delta = len(empty_1018) - len(c1018.raw)

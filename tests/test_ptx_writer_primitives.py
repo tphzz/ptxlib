@@ -4,12 +4,8 @@ from __future__ import annotations
 
 import pytest
 
-from ptxlib import (
-    PtxAutomationPoint,
-    PtxSession,
-    decrypt_ptx,
-    generate_ptx_uuid,
-)
+from ptxlib import PtxAutomationPoint, PtxSession
+from ptxlib.lowlevel import decrypt_ptx, generate_ptx_uuid
 from ptxlib.lowlevel import (
     PtxIndex0002,
     PtxIndexEntry,
@@ -27,8 +23,8 @@ from ptxlib.lowlevel import (
     serialize_folder_tree_210c,
     serialize_index_0002,
 )
-from ptxlib.models import UUID_PREFIX
-from ptxlib.parser_timeline import parse_clip_gain_curves_2637
+from ptxlib._core.models import UUID_PREFIX
+from ptxlib._parsing.parser_timeline import parse_clip_gain_curves_2637
 from test_ptx_core import _build_synthetic_ptx
 
 

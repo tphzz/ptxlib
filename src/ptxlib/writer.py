@@ -2,36 +2,39 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import struct
 from typing import Any
 import uuid
 
-from ._document import PtxBuffer
-from .codec import (
-    atomic_write_bytes,
+from ._patching.document import PtxBuffer, assemble_top_chunks
+from ._patching.layout import (
+    apply_track_layout_replacements,
+    compute_unified_layout,
+    empty_optional_chunk,
+)
+from ._core.codec import (
     iter_top_chunks,
     normalize_ptx_uuid16,
-    read_file_bounded,
     validate_index_0002,
 )
-from .models import (
+from ._core.io import atomic_write_bytes, read_file_bounded
+from ._core.models import (
     VALID_PROTOOLS_BIT_DEPTHS,
     VALID_PROTOOLS_SAMPLE_RATES,
+    AudioFileWriteSpec,
     PtxChunk,
     PtxCorruptFileError,
     PtxValidationError,
 )
-from .parser import PtxSession
+from ._parsing.parser import ParsedPtxSession
 from .patch_builder import PatchSummary, PtxPatchBuilder, empty_patch_summary
-from .patch_session import patch_session_settings_on_buffer
-from .writer_blueprints import resolve_track_format_codes
-from .writer_chunks import serialize_directory_tree_103a
-from .writer_index import apply_rebuilt_index_0002
-from .writer_skeleton import create_blank_ptx_decrypted
-from .writer_media_mutations import (
-    AudioFileWriteSpec,
+from ._patching.session import patch_session_settings_on_buffer
+from ._writing.blueprints import resolve_track_format_codes
+from ._writing.index import apply_rebuilt_index_0002
+from ._writing.skeleton import create_blank_ptx_decrypted
+from ._writing.media_mutations import (
     ClipWriteSpec,
     MediaSurvivalPlan,
     MidiSurvivalPlan,
@@ -43,13 +46,11 @@ from .writer_media_mutations import (
     plan_existing_media_survival,
     plan_existing_midi_survival,
 )
-from .writer_primitives import (
-    build_zchunk,
+from ._writing.primitives import (
     generate_ptx_uuid,
     parse_index_0002,
-    serialize_folder_tree_210c,
 )
-from .writer_specs import (
+from ._writing.specs import (
     OfflineAudioTrackRequest,
     OfflineClipSpec as OfflineClipSpec,
     OfflineFadeRequest as OfflineFadeRequest,
@@ -62,16 +63,9 @@ from .writer_specs import (
     validate_template_supported,
     validate_write_request,
 )
-from .writer_track_mutations import (
-    NewAudioTrackSpec,
+from ._writing.track_mutations import (
+    NewTrackSpec,
     TrackSlotOp,
-    mutate_202b_groups_for_track_map,
-    mutate_2030_markers_for_track_map,
-    mutate_2107_tracks,
-    mutate_210c_folders,
-    mutate_2519_tracks,
-    mutate_2587_ui_state,
-    mutate_2624_mixer,
 )
 
 _FOLDER_TRACK_TYPES = frozenset({"RoutingFolder", "BasicFolder"})
@@ -81,7 +75,7 @@ _FOLDER_TRACK_TYPES = frozenset({"RoutingFolder", "BasicFolder"})
 class _StructuralMutationPlan:
     old_track_count: int
     request: OfflinePtxWriteRequest
-    new_specs: tuple[NewAudioTrackSpec, ...]
+    new_specs: tuple[NewTrackSpec, ...]
     clips: tuple[ClipWriteSpec, ...]
     layout: tuple[TrackSlotOp, ...]
     old_to_new: Mapping[int, int]
@@ -96,29 +90,6 @@ def _chunk_u32_count(chunk_raw: bytes, label: str) -> int:
     if len(chunk_raw) < 13:
         raise PtxCorruptFileError(f"Truncated {label} container chunk")
     return int(struct.unpack_from("<I", chunk_raw, 9)[0])
-
-
-def _empty_optional_chunk(tag: int) -> bytes:
-    if tag == 0x0F3D:
-        return build_zchunk(0x0F3D, struct.pack("<I", 0), version=1)
-    if tag == 0x1004:
-        empty_103a = serialize_directory_tree_103a([], version=1)
-        return build_zchunk(0x1004, struct.pack("<I", 0) + empty_103a + struct.pack("<I", 0) + empty_103a, version=3)
-    if tag == 0x2637:
-        return build_zchunk(0x2637, struct.pack("<I", 0), version=1)
-    if tag == 0x262A:
-        return build_zchunk(0x262A, struct.pack("<I", 0), version=1)
-    if tag == 0x1054:
-        return build_zchunk(0x1054, struct.pack("<I", 0) + build_zchunk(0x4828, b"\x00\x00\x00\x00", version=2), version=2)
-    if tag == 0x1015:
-        return build_zchunk(0x1015, struct.pack("<I", 0) + build_zchunk(0x4829, b"\x00\x00\x00\x00", version=2), version=2)
-    if tag == 0x1058:
-        return build_zchunk(0x1058, struct.pack("<I", 0), version=1)
-    if tag == 0x2030:
-        return build_zchunk(0x2030, struct.pack("<I", 0) + (b"\x00" * 8), version=5)
-    if tag == 0x210C:
-        return serialize_folder_tree_210c([], version=1)
-    raise PtxValidationError(f"Unsupported synthesized chunk tag 0x{tag:04x}")
 
 
 def _make_clip_spec(
@@ -232,7 +203,7 @@ def _emit_track_clips(
 
 
 def _prepare_clips_and_specs(
-    session: PtxSession,
+    session: ParsedPtxSession,
     requests: Sequence[OfflineAudioTrackRequest],
     audio_files: Sequence[AudioFileWriteSpec],
     folder_uuid_by_name_lc: Mapping[str, bytes],
@@ -241,9 +212,9 @@ def _prepare_clips_and_specs(
     base_clip_index: int = 0,
     base_lane_index: int = 0,
     base_playlist_index: int = 0,
-) -> tuple[tuple[NewAudioTrackSpec, ...], tuple[ClipWriteSpec, ...]]:
+) -> tuple[tuple[NewTrackSpec, ...], tuple[ClipWriteSpec, ...]]:
     clips: list[ClipWriteSpec] = []
-    specs: list[NewAudioTrackSpec] = []
+    specs: list[NewTrackSpec] = []
     next_lane = base_lane_index
     for req_offset, req in enumerate(requests):
         _lw, _mw, _ew, resolved_ch = resolve_track_format_codes(req.channels, req.track_format)
@@ -255,7 +226,7 @@ def _prepare_clips_and_specs(
             base_audio_file_index=base_audio_file_index, base_clip_index=base_clip_index,
         )
         parent_uid = _resolve_parent_uuid(req.parent_folder_uuid_hex, req.parent_folder_name, folder_uuid_by_name_lc)
-        specs.append(NewAudioTrackSpec(
+        specs.append(NewTrackSpec(
             track_name=req.track_name, track_uuid16=generate_ptx_uuid(),
             playlist_uuid16=generate_ptx_uuid(), channels=resolved_ch,
             parent_folder_uuid16=parent_uid, output_bus=out_bus,
@@ -271,14 +242,14 @@ def _prepare_clips_and_specs(
 
 
 def _prepare_non_audio_specs(
-    session: PtxSession,
+    session: ParsedPtxSession,
     extra_tracks: Sequence[OfflineNonAudioTrackRequest],
     folder_uuid_by_name_lc: Mapping[str, bytes],
     preassigned_uuids: Mapping[int, bytes],
     *,
     base_midi_index: int = 0,
-) -> tuple[NewAudioTrackSpec, ...]:
-    specs: list[NewAudioTrackSpec] = []
+) -> tuple[NewTrackSpec, ...]:
+    specs: list[NewTrackSpec] = []
     next_midi = base_midi_index
     for idx, extra in enumerate(extra_tracks):
         out_bus = resolve_output_bus(session, extra.output_bus_name) if extra.output_bus_name else None
@@ -290,7 +261,7 @@ def _prepare_non_audio_specs(
             midi_idx = next_midi
             next_midi += 1
             midi_uid = generate_ptx_uuid()
-        specs.append(NewAudioTrackSpec(
+        specs.append(NewTrackSpec(
             track_name=extra.track_name, track_uuid16=preassigned_uuids[idx],
             playlist_uuid16=b"\x00" * 16, channels=channels,
             parent_folder_uuid16=parent_uid, output_bus=out_bus,
@@ -304,238 +275,6 @@ def _prepare_non_audio_specs(
     return tuple(specs)
 
 
-@dataclass(frozen=True)
-class _LayoutNode:
-    key: str
-    slot: TrackSlotOp
-    uuid16: bytes
-    is_folder: bool
-
-
-def _insert_anchored_siblings(sib_list: list[_LayoutNode], anchored: list[tuple[NewAudioTrackSpec, _LayoutNode]]) -> None:
-    """Insert anchored sibling nodes into *sib_list*, preserving declaration order and chained ``insert_after`` groups."""
-    after_cursor: dict[str, str] = {}
-    remaining = list(anchored)
-    while remaining:
-        progressed = False
-        next_rem: list[tuple[NewAudioTrackSpec, _LayoutNode]] = []
-        for spec, node in remaining:
-            is_before = spec.insert_before_name is not None
-            anc_raw = spec.insert_before_name if is_before else spec.insert_after_name
-            if anc_raw is None:
-                continue
-            anc_key = anc_raw.lower()
-            target_key = anc_key
-            if not is_before:
-                seen_cur: set[str] = set()
-                while target_key in after_cursor and target_key not in seen_cur:
-                    seen_cur.add(target_key)
-                    target_key = after_cursor[target_key]
-            pos = next((i for i, n in enumerate(sib_list) if n.key == target_key), -1)
-            if pos < 0:
-                next_rem.append((spec, node))
-                continue
-            sib_list.insert(pos if is_before else pos + 1, node)
-            if not is_before:
-                after_cursor[anc_key] = node.key
-            progressed = True
-        if not progressed:
-            names = [s.track_name for s, _ in next_rem]
-            raise PtxValidationError(f"Could not place anchored tracks {names}; check anchor/folder references")
-        remaining = next_rem
-
-
-def _resolve_new_spec_parents(
-    new_specs: Sequence[NewAudioTrackSpec],
-    existing_parent: Mapping[str, bytes | None],
-) -> dict[str, bytes | None]:
-    spec_by_key = {s.track_name.lower(): s for s in new_specs}
-    resolved: dict[str, bytes | None] = dict(existing_parent)
-
-    def _get(key: str, visiting: set[str]) -> bytes | None:
-        if key in resolved:
-            return resolved[key]
-        if key in visiting:
-            raise PtxValidationError(f"Cycle detected in track placement anchors involving {key!r}")
-        spec = spec_by_key[key]
-        anc_raw = spec.insert_before_name if spec.insert_before_name is not None else spec.insert_after_name
-        if anc_raw is None:
-            resolved[key] = spec.parent_folder_uuid16
-            return spec.parent_folder_uuid16
-        anc_parent = _get(anc_raw.lower(), visiting | {key})
-        if spec.parent_folder_uuid16 is not None and spec.parent_folder_uuid16 != anc_parent:
-            raise PtxValidationError(f"Track {spec.track_name!r}: parent_folder conflicts with anchor {anc_raw!r}")
-        resolved[key] = anc_parent
-        return anc_parent
-
-    for spec in new_specs:
-        _get(spec.track_name.lower(), set())
-    return resolved
-
-
-def _build_surviving_track_tree(
-    session: PtxSession,
-    delete_lc: set[str],
-) -> tuple[dict[bytes | None, list[_LayoutNode]], dict[str, bytes | None], set[bytes], set[bytes], list[str]]:
-    deleted_uuids: set[bytes] = set()
-    deleted_actual: list[str] = []
-    surviving_folders: set[bytes] = set()
-    for trk in session.tracks:
-        t_uuid = bytes.fromhex(trk.uuid_hex) if trk.uuid_hex else b""
-        if trk.name.lower() in delete_lc:
-            if t_uuid:
-                deleted_uuids.add(t_uuid)
-            deleted_actual.append(trk.name)
-        elif trk.track_type in _FOLDER_TRACK_TYPES and t_uuid:
-            surviving_folders.add(t_uuid)
-
-    siblings: dict[bytes | None, list[_LayoutNode]] = {}
-    existing_parent: dict[str, bytes | None] = {}
-    for old_idx, trk in enumerate(session.tracks):
-        if trk.name.lower() in delete_lc:
-            continue
-        t_uuid = bytes.fromhex(trk.uuid_hex) if trk.uuid_hex else b""
-        p_uid: bytes | None = None
-        if trk.parent_folder_uuid:
-            try:
-                cand = normalize_ptx_uuid16(trk.parent_folder_uuid)
-                if cand in surviving_folders:
-                    p_uid = cand
-            except ValueError:
-                p_uid = None
-        key = trk.name.lower()
-        existing_parent[key] = p_uid
-        siblings.setdefault(p_uid, []).append(
-            _LayoutNode(key=key, slot=TrackSlotOp(old_index=old_idx), uuid16=t_uuid, is_folder=trk.track_type in _FOLDER_TRACK_TYPES)
-        )
-    return siblings, existing_parent, surviving_folders, deleted_uuids, deleted_actual
-
-
-def _flatten_layout_tree(
-    siblings: Mapping[bytes | None, Sequence[_LayoutNode]],
-    surviving_folders: set[bytes],
-    expected_new_count: int,
-) -> tuple[tuple[TrackSlotOp, ...], dict[int, int], dict[bytes, list[bytes]]]:
-    layout: list[TrackSlotOp] = []
-    old_to_new: dict[int, int] = {}
-    ordered_folder_children: dict[bytes, list[bytes]] = {f_uid: [] for f_uid in surviving_folders}
-    placed_new: set[bytes] = set()
-
-    def _emit(parent_uid: bytes | None, stack: set[bytes]) -> None:
-        children = siblings.get(parent_uid, ())
-        if parent_uid is not None:
-            ordered_folder_children[parent_uid] = [c.uuid16 for c in children if c.uuid16]
-        for child in children:
-            if child.slot.old_index is not None:
-                old_to_new[child.slot.old_index] = len(layout)
-            else:
-                placed_new.add(child.uuid16)
-            layout.append(child.slot)
-            if child.is_folder and child.uuid16:
-                if child.uuid16 in stack:
-                    raise PtxValidationError(f"Cycle detected in folder hierarchy at {child.key!r}")
-                _emit(child.uuid16, stack | {child.uuid16})
-
-    _emit(None, set())
-    if len(placed_new) != expected_new_count:
-        raise PtxValidationError(f"Placed {len(placed_new)}/{expected_new_count} requested tracks; check parent folder references")
-    return tuple(layout), old_to_new, ordered_folder_children
-
-
-def _compute_unified_layout(
-    session: PtxSession,
-    new_specs: Sequence[NewAudioTrackSpec],
-    delete_names: Sequence[str],
-) -> tuple[
-    tuple[TrackSlotOp, ...],
-    dict[int, int],
-    dict[bytes, list[bytes]],
-    dict[bytes, list[bytes]],
-    frozenset[bytes],
-    tuple[str, ...],
-]:
-    """Build final tree-ordered track slots, old->new map, folder insertions, exact 0x210C order, and deleted UUIDs."""
-    siblings, existing_parent, surviving_folders, deleted_uuids, deleted_actual = _build_surviving_track_tree(
-        session, {n.lower() for n in delete_names},
-    )
-    eff_parents = _resolve_new_spec_parents(new_specs, existing_parent)
-    by_start: dict[bytes | None, list[_LayoutNode]] = {}
-    by_end: dict[bytes | None, list[_LayoutNode]] = {}
-    by_anchored: dict[bytes | None, list[tuple[NewAudioTrackSpec, _LayoutNode]]] = {}
-    folder_insertions: dict[bytes, list[bytes]] = {}
-    for spec in new_specs:
-        p_uid = eff_parents[spec.track_name.lower()]
-        node = _LayoutNode(
-            key=spec.track_name.lower(), slot=TrackSlotOp(new_track=spec),
-            uuid16=spec.track_uuid16, is_folder=spec.track_type in _FOLDER_TRACK_TYPES,
-        )
-        if p_uid is not None:
-            folder_insertions.setdefault(p_uid, []).append(spec.track_uuid16)
-        if spec.insert_before_name is not None or spec.insert_after_name is not None:
-            by_anchored.setdefault(p_uid, []).append((spec, node))
-        elif p_uid is not None and spec.folder_position == "start":
-            by_start.setdefault(p_uid, []).append(node)
-        else:
-            by_end.setdefault(p_uid, []).append(node)
-
-    for p_uid in set(siblings) | set(by_start) | set(by_end) | set(by_anchored):
-        sib_list = siblings.setdefault(p_uid, [])
-        if p_uid in by_start:
-            sib_list[:0] = by_start[p_uid]
-        if p_uid in by_end:
-            sib_list.extend(by_end[p_uid])
-        if p_uid in by_anchored:
-            _insert_anchored_siblings(sib_list, by_anchored[p_uid])
-
-    layout, old_to_new, ordered_folder_children = _flatten_layout_tree(siblings, surviving_folders, len(new_specs))
-    return layout, old_to_new, folder_insertions, ordered_folder_children, frozenset(deleted_uuids), tuple(deleted_actual)
-
-
-def _assemble_chunks_with_insertions(
-    dec_header: bytes,
-    top_chunks: Sequence[PtxChunk],
-    replacements: Mapping[int, bytes],
-) -> bytearray:
-    """Emit top-level chunks replacing last occurrence of mutated tags and inserting synthesized chunks."""
-    last_idx_by_tag: dict[int, int] = {chunk.tag: idx for idx, chunk in enumerate(top_chunks)}
-    insertions_after: dict[int, list[bytes]] = {}
-    insertions_before: dict[int, list[bytes]] = {}
-
-    def _schedule_missing(tag: int, *, after: Sequence[int] = (), before: Sequence[int] = ()) -> None:
-        if tag in last_idx_by_tag or tag not in replacements:
-            return
-        for anchor in after:
-            if anchor in last_idx_by_tag:
-                insertions_after.setdefault(last_idx_by_tag[anchor], []).append(replacements[tag])
-                return
-        for anchor in before:
-            if anchor in last_idx_by_tag:
-                insertions_before.setdefault(last_idx_by_tag[anchor], []).append(replacements[tag])
-                return
-        insertions_before.setdefault(last_idx_by_tag.get(0x0002, len(top_chunks)), []).append(replacements[tag])
-
-    _schedule_missing(0x0F3D, after=(0x2032, 0x1028), before=(0x1004, 0x2027))
-    _schedule_missing(0x1004, after=(0x0F3D, 0x2032, 0x1028), before=(0x2027, 0x2096))
-    _schedule_missing(0x2637, after=(0x204D,), before=(0x262C, 0x262A, 0x2721, 0x1054, 0x1015, 0x1055, 0x210C, 0x2107, 0x2624))
-    _schedule_missing(0x262A, after=(0x2637, 0x2632, 0x204D), before=(0x2721, 0x1054, 0x1015, 0x1055, 0x210C, 0x2107, 0x2624))
-    _schedule_missing(0x1054, after=(0x2437, 0x2029), before=(0x1015, 0x1055, 0x210C, 0x2107))
-    _schedule_missing(0x1015, after=(0x1054, 0x2437), before=(0x1055, 0x1058, 0x210C, 0x2107))
-    _schedule_missing(0x1058, after=(0x1055, 0x1015, 0x1054), before=(0x2604, 0x210C, 0x2107, 0x2624))
-    _schedule_missing(0x2030, after=(0x271A, 0x2505, 0x2066), before=(0x2550, 0x2587, 0x0002))
-    _schedule_missing(0x210C, before=(0x2107, 0x2624))
-
-    out = bytearray(dec_header)
-    for idx, chunk in enumerate(top_chunks):
-        for raw_ins in insertions_before.get(idx, ()):
-            out.extend(raw_ins)
-        out.extend(replacements[chunk.tag] if (chunk.tag in replacements and last_idx_by_tag[chunk.tag] == idx) else chunk.raw)
-        for raw_ins in insertions_after.get(idx, ()):
-            out.extend(raw_ins)
-    for raw_ins in insertions_before.get(len(top_chunks), ()):
-        out.extend(raw_ins)
-    return out
-
-
 def _apply_structural_mutations(dec_base: bytes, top_chunks: Sequence[PtxChunk], plan: _StructuralMutationPlan) -> bytearray:
     template_index = parse_index_0002(dec_base)
     if template_index is None:
@@ -543,59 +282,48 @@ def _apply_structural_mutations(dec_base: bytes, top_chunks: Sequence[PtxChunk],
     by_tag = {c.tag: c.raw for c in top_chunks}
     req = plan.request
     new_1004, root_path = mutate_1004_audio_files(
-        by_tag.get(0x1004) or _empty_optional_chunk(0x1004),
+        by_tag.get(0x1004) or empty_optional_chunk(0x1004),
         req.audio_files, session_dir=req.session_dir, volume_serial_u32=req.volume_serial_u32,
     )
     new_1015, new_1054 = mutate_1015_and_1054_media(
-        by_tag.get(0x1015) or _empty_optional_chunk(0x1015),
-        by_tag.get(0x1054) or _empty_optional_chunk(0x1054),
+        by_tag.get(0x1015) or empty_optional_chunk(0x1015),
+        by_tag.get(0x1054) or empty_optional_chunk(0x1054),
         plan.new_specs, survival=plan.survival,
     )
-    replacements: dict[int, bytes] = {
-        0x1015: new_1015,
-        0x1054: new_1054,
-        0x202B: mutate_202b_groups_for_track_map(by_tag[0x202B], plan.old_to_new, len(plan.layout)),
-        0x2107: mutate_2107_tracks(by_tag[0x2107], plan.layout, expected_old_count=plan.old_track_count),
-        0x2519: mutate_2519_tracks(by_tag[0x2519], plan.layout, expected_old_count=plan.old_track_count),
-        0x2624: mutate_2624_mixer(
-            by_tag[0x2624], plan.layout,
-            expected_old_count=plan.old_track_count,
-            old_playlist_to_new=plan.survival.old_playlist_to_new,
-            old_midi_to_new=plan.midi_survival.old_midi_to_new,
-        ),
-    }
+    replacements = apply_track_layout_replacements(
+        by_tag,
+        old_track_count=plan.old_track_count,
+        layout=plan.layout,
+        old_to_new=plan.old_to_new,
+        folder_insertions=plan.folder_insertions,
+        ordered_folder_children=plan.ordered_folder_children,
+        deleted_uuids=plan.deleted_uuids,
+        old_playlist_to_new=plan.survival.old_playlist_to_new,
+        old_midi_to_new=plan.midi_survival.old_midi_to_new,
+    )
+    replacements[0x1015] = new_1015
+    replacements[0x1054] = new_1054
     if 0x1004 in by_tag or req.audio_files:
         replacements[0x1004] = new_1004
     if 0x262A in by_tag or plan.clips:
-        replacements[0x262A] = mutate_262a_clips(by_tag.get(0x262A) or _empty_optional_chunk(0x262A), plan.clips)
+        replacements[0x262A] = mutate_262a_clips(by_tag.get(0x262A) or empty_optional_chunk(0x262A), plan.clips)
     has_midi_change = any(nt.track_type in ("Midi", "Instrument") for nt in plan.new_specs) or (
         0x1058 in by_tag and len(plan.midi_survival.entries) != _chunk_u32_count(by_tag[0x1058], "0x1058")
     )
     if has_midi_change:
         replacements[0x1058] = mutate_1058_midi_tracks(
-            by_tag.get(0x1058) or _empty_optional_chunk(0x1058), plan.new_specs, midi_survival=plan.midi_survival,
-        )
-    if 0x210C in by_tag or plan.folder_insertions:
-        replacements[0x210C] = mutate_210c_folders(
-            by_tag.get(0x210C) or _empty_optional_chunk(0x210C),
-            plan.folder_insertions,
-            set(plan.deleted_uuids),
-            ordered_folder_children=plan.ordered_folder_children,
+            by_tag.get(0x1058) or empty_optional_chunk(0x1058), plan.new_specs, midi_survival=plan.midi_survival,
         )
     if 0x2637 not in by_tag and req.clip_gains_db:
-        replacements[0x2637] = _empty_optional_chunk(0x2637)
+        replacements[0x2637] = empty_optional_chunk(0x2637)
     if 0x2030 not in by_tag and req.markers:
-        replacements[0x2030] = _empty_optional_chunk(0x2030)
-    if 0x2587 in by_tag:
-        replacements[0x2587] = mutate_2587_ui_state(by_tag[0x2587], plan.layout, expected_old_count=plan.old_track_count)
-    if 0x2030 in by_tag:
-        remapped_2030 = mutate_2030_markers_for_track_map(by_tag[0x2030], plan.old_to_new)
-        if remapped_2030 != by_tag[0x2030]:
-            replacements[0x2030] = remapped_2030
+        replacements[0x2030] = empty_optional_chunk(0x2030)
     if req.audio_files:
-        replacements[0x0F3D] = mutate_0f3d_volumes(by_tag.get(0x0F3D) or _empty_optional_chunk(0x0F3D), req.volume_serial_u32, req.volume_label, root_path)
+        replacements[0x0F3D] = mutate_0f3d_volumes(
+            by_tag.get(0x0F3D) or empty_optional_chunk(0x0F3D), req.volume_serial_u32, req.volume_label, root_path,
+        )
 
-    out = _assemble_chunks_with_insertions(dec_base[:0x1F], top_chunks, replacements)
+    out = assemble_top_chunks(dec_base, replacements, insert_missing_canonical=True)
     apply_rebuilt_index_0002(out, template_index, dec_base)
     return out
 
@@ -629,17 +357,9 @@ def _apply_post_patches_on_buffer(
     ptx_buf: PtxBuffer,
     request: OfflinePtxWriteRequest,
     session_settings_summary: dict[str, Any],
+    *,
+    extra_patch_hook: Callable[[PtxPatchBuilder], None] | None = None,
 ) -> tuple[PtxBuffer, PatchSummary]:
-    has_work = bool(
-        request.clip_gains_db or request.slot_a_trims_db or request.track_volumes_db
-        or request.track_states or request.markers or request.fades or request.group_requests
-        or request.deselect_all_tracks
-        or request.active_window is not None or request.edit_scroll_y is not None
-    )
-    if not has_work:
-        summary = empty_patch_summary()
-        summary["session_settings"] = dict(session_settings_summary)
-        return ptx_buf, summary
     builder = PtxPatchBuilder.from_buffer(ptx_buf)
     if request.clip_gains_db:
         builder.set_clip_gains(request.clip_gains_db, skip_empty_tracks=True)
@@ -671,6 +391,12 @@ def _apply_post_patches_on_buffer(
         builder.deselect_all_tracks()
     if request.active_window is not None or request.edit_scroll_y is not None:
         builder.set_window_view(active_window=request.active_window, edit_scroll_y=request.edit_scroll_y)
+    if extra_patch_hook is not None:
+        extra_patch_hook(builder)
+    if not builder.has_pending_changes:
+        summary = empty_patch_summary()
+        summary["session_settings"] = dict(session_settings_summary)
+        return ptx_buf, summary
     out_buf, summary = builder.build_buffer(validate=False)
     summary["session_settings"].update(session_settings_summary)
     return out_buf, summary
@@ -690,7 +416,7 @@ def _verify_written_buffer(
     if not validate_index_0002(dec):
         raise PtxCorruptFileError("Offline .ptx verification failed: trailing 0x0002 index missing or invalid")
     by_tag = {c.tag: c.raw for c in iter_top_chunks(dec, strict=True)}
-    session = PtxSession(dec, xor_delta=ptx_buf.xor_delta)
+    session = ParsedPtxSession(dec, xor_delta=ptx_buf.xor_delta)
     baseline_set = set(baseline_warnings)
     new_warnings = [w for w in session.warnings if w not in baseline_set]
     if new_warnings:
@@ -736,7 +462,7 @@ def _prepare_validated_base(
 
 
 def _plan_folder_uuids(
-    session: PtxSession,
+    session: ParsedPtxSession,
     extra_tracks: Sequence[OfflineNonAudioTrackRequest],
     delete_lc: set[str],
 ) -> tuple[dict[str, bytes], dict[int, bytes]]:
@@ -757,6 +483,8 @@ def _plan_folder_uuids(
 def build_offline_ptx_buffer(
     template_source: bytes | PtxBuffer,
     request: OfflinePtxWriteRequest,
+    *,
+    extra_patch_hook: Callable[[PtxPatchBuilder], None] | None = None,
 ) -> tuple[PtxBuffer, OfflinePtxWriteResult]:
     """Synthesize a validated decrypted ``PtxBuffer`` purely in memory from *template_source*."""
     base_buf, top_chunks, settings_summary = _prepare_validated_base(template_source, request)
@@ -767,21 +495,15 @@ def build_offline_ptx_buffer(
     by_tag = {c.tag: c.raw for c in top_chunks}
     delete_lc = {n.lower() for n in request.delete_track_names}
     deleted_old_indices = [i for i, trk in enumerate(session.tracks) if trk.name.lower() in delete_lc]
-    ordered_tracks = request.tracks
-    ordered_extra = request.extra_tracks
+    ordered_tracks, ordered_extra = request.tracks, request.extra_tracks
     if request.track_order:
         order_map = {n.lower(): i for i, n in enumerate(request.track_order)}
-        ordered_tracks = tuple(
-            t for _i, t in sorted(enumerate(ordered_tracks), key=lambda it: (order_map.get(it[1].track_name.lower(), len(order_map)), it[0]))
-        )
-        ordered_extra = tuple(
-            t for _i, t in sorted(enumerate(ordered_extra), key=lambda it: (order_map.get(it[1].track_name.lower(), len(order_map)), it[0]))
-        )
+        ordered_tracks = tuple(t for _i, t in sorted(enumerate(ordered_tracks), key=lambda it: (order_map.get(it[1].track_name.lower(), len(order_map)), it[0])))
+        ordered_extra = tuple(t for _i, t in sorted(enumerate(ordered_extra), key=lambda it: (order_map.get(it[1].track_name.lower(), len(order_map)), it[0])))
     folder_uuid_by_name_lc, preassigned_extra_uuids = _plan_folder_uuids(session, ordered_extra, delete_lc)
 
     survival = plan_existing_media_survival(
-        by_tag.get(0x1015) or _empty_optional_chunk(0x1015),
-        by_tag.get(0x1054) or _empty_optional_chunk(0x1054),
+        by_tag.get(0x1015) or empty_optional_chunk(0x1015), by_tag.get(0x1054) or empty_optional_chunk(0x1054),
         request.delete_track_names, c2624_raw=by_tag[0x2624], deleted_old_indices=deleted_old_indices,
     )
     base_af_count = _chunk_u32_count(by_tag[0x1004], "0x1004") if 0x1004 in by_tag else 0
@@ -792,22 +514,16 @@ def build_offline_ptx_buffer(
         base_lane_index=len(survival.lanes), base_playlist_index=len(survival.playlists),
     )
     midi_survival = plan_existing_midi_survival(
-        by_tag.get(0x1058) or _empty_optional_chunk(0x1058), by_tag[0x2624], deleted_old_indices,
+        by_tag.get(0x1058) or empty_optional_chunk(0x1058), by_tag[0x2624], deleted_old_indices,
     )
     extra_specs = _prepare_non_audio_specs(
-        session, ordered_extra, folder_uuid_by_name_lc, preassigned_extra_uuids,
-        base_midi_index=len(midi_survival.entries),
+        session, ordered_extra, folder_uuid_by_name_lc, preassigned_extra_uuids, base_midi_index=len(midi_survival.entries),
     )
     new_specs = (*audio_specs, *extra_specs)
     if request.track_order:
         order_map = {n.lower(): i for i, n in enumerate(request.track_order)}
-        new_specs = tuple(
-            spec for _i, spec in sorted(
-                enumerate(new_specs),
-                key=lambda item: (order_map.get(item[1].track_name.lower(), len(order_map)), item[0]),
-            )
-        )
-    layout, old_to_new, folder_insertions, ordered_folder_children, deleted_uuids, deleted_actual = _compute_unified_layout(
+        new_specs = tuple(spec for _i, spec in sorted(enumerate(new_specs), key=lambda item: (order_map.get(item[1].track_name.lower(), len(order_map)), item[0])))
+    layout, old_to_new, folder_insertions, ordered_folder_children, deleted_uuids, deleted_actual = compute_unified_layout(
         session, new_specs, request.delete_track_names,
     )
     mut_plan = _StructuralMutationPlan(
@@ -817,12 +533,14 @@ def build_offline_ptx_buffer(
         deleted_uuids=deleted_uuids, survival=survival, midi_survival=midi_survival,
     )
     mutated_buf = PtxBuffer(_apply_structural_mutations(dec_base, top_chunks, mut_plan), base_buf.xor_delta, base_buf.k0)
-    final_buf, summary = _apply_post_patches_on_buffer(mutated_buf, request, settings_summary)
-
+    final_buf, summary = _apply_post_patches_on_buffer(
+        mutated_buf, request, settings_summary, extra_patch_hook=extra_patch_hook,
+    )
+    extra_playlists = sum(1 for item in summary["clip_ops"] if isinstance(item, dict) and "playlist_index" in item)
     created_names = tuple(spec.track_name for spec in new_specs)
     _verify_written_buffer(
         final_buf, len(layout), created_names, base_af_count + len(request.audio_files),
-        base_clip_count + len(clips), len(survival.playlists) + len(audio_specs),
+        base_clip_count + len(clips), len(survival.playlists) + len(audio_specs) + extra_playlists,
         baseline_warnings=baseline_warnings,
     )
     return final_buf, OfflinePtxWriteResult(

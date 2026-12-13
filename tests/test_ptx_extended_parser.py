@@ -7,17 +7,11 @@ import struct
 
 import pytest
 
-from ptxlib import (
-    TICKS_PER_QUARTER,
-    ZERO_TICKS,
-    PtxSession,
-    decrypt_ptx,
-    encrypt_ptx,
-    format_timecode,
-    lookup_pt_color_rgb,
-)
+from ptxlib import PtxSession, format_timecode
+from ptxlib.constants import TICKS_PER_QUARTER, ZERO_TICKS
+from ptxlib.lowlevel import decrypt_ptx, encrypt_ptx, lookup_pt_color_rgb
 from ptxlib.lowlevel import find_subchunks, parse_chunk_tree, parse_control_curve
-from ptxlib.models import PTX_MAGIC, UUID_PREFIX
+from ptxlib._core.models import PTX_MAGIC, UUID_PREFIX
 
 
 def _zchunk(tag: int, body: bytes, version: int = 1) -> bytes:

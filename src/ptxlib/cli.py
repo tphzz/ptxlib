@@ -12,25 +12,23 @@ from pathlib import Path
 import re
 from typing import Any
 
-from ._document import UNSET as _UNSET
-from .codec import atomic_write_bytes, decrypt_pt_legacy, decrypt_ptx, read_file_bounded
-from .diagnostics import diff_ptx_chunks, generate_missing_audio, verify_directory_0002
-from .editor import TrackEditor
-from .graph_export import (
-    _filter_graph_focus,
+from ._patching.document import UNSET as _UNSET
+from ._core.codec import decrypt_pt_legacy, decrypt_ptx, exceeds_json_depth
+from ._core.io import atomic_write_bytes, is_unsafe_local_path, read_file_bounded
+from .diagnostics import diff_ptx_chunks, diff_ptx_sessions, generate_missing_audio, verify_directory_0002
+from .editor import PtxSessionEditor, TrackEditor
+from ._parsing.graph_export import (
     build_routing_graph,
     export_routing_graphml,
     export_routing_json,
     export_routing_mermaid,
+    filter_graph_focus,
 )
-from .graph_html import RoutingHtmlView, export_routing_html
-from .models import PtxNotFoundError, PtxTrack, PtxValidationError
-from .patch_tracks import patch_deselect_all_tracks
-from .patcher import patch_slot_a_trim_gains
-from .plugin_decoders import decode_plugin_insert, insert_state_hash
-from .session import PtxSession, PtxSessionEditor
-from .units import parse_color_index
-from .writer import OfflineNonAudioTrackRequest, OfflinePtxWriteRequest, build_offline_ptx_bytes
+from ._parsing.graph_html import RoutingHtmlView, export_routing_html
+from ._core.models import PtxNotFoundError, PtxValidationError
+from ._parsing.plugin_decoders import decode_plugin_insert, insert_state_hash
+from .session import PtxSession
+from ._core.units import parse_color_index
 
 _KNOWN_RECIPE_KEYS: frozenset[str] = frozenset({
     "suffix", "description", "deselect_all_tracks", "window_view",
@@ -47,18 +45,14 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def _format_db(val: float | None) -> str:
-    if val is None or not math.isfinite(val):
-        return "-"
-    if val <= -140.0:
-        return "-inf"
-    if abs(val) < 0.05:
-        return "0.0"
-    return f"{val:+.1f}"
-
-
 def _slugify(text: str) -> str:
     return re.sub(r"[^a-zA-Z0-9]+", "-", text.strip().lower()).strip("-") or "patched"
+
+
+def _ensure_safe_output_parent(dst: Path) -> None:
+    if is_unsafe_local_path(dst):
+        raise PtxValidationError(f"Refusing to write unsafe or network path: {dst}")
+    dst.parent.mkdir(parents=True, exist_ok=True)
 
 
 def _cmd_info(args: argparse.Namespace) -> int:
@@ -123,11 +117,11 @@ def _cmd_graph(args: argparse.Namespace) -> int:
             include_vcas=inc_vcas, include_folders=(fmt == "json"),
         )
         if focus:
-            graph = _filter_graph_focus(graph, focus)
+            graph = filter_graph_focus(graph, focus)
         output = export_routing_graphml(graph) if fmt == "graphml" else export_routing_json(graph)
 
     if out_path is not None:
-        out_path.parent.mkdir(parents=True, exist_ok=True)
+        _ensure_safe_output_parent(out_path)
         atomic_write_bytes(out_path, output.encode("utf-8"))
         print(f"Wrote {fmt} routing graph to: {out_path}")
     else:
@@ -180,48 +174,44 @@ def _cmd_plugins(args: argparse.Namespace) -> int:
     return 0
 
 
-def _track_sig(trk: PtxTrack) -> dict[str, Any]:
-    return {
-        "index": trk.index,
-        "type": trk.track_type,
-        "parent": trk.parent_folder_name,
-        "input": trk.input_path.name if trk.input_path else None,
-        "output": trk.main_output.name if trk.main_output else None,
-        "volume_db": _format_db(trk.volume_db),
-        "solo_safe": trk.is_solo_safe,
-        "muted": trk.is_muted,
-        "inactive": trk.is_inactive,
-        "inserts": {
-            i.slot: (i.plugin_name or i.fourcc, i.is_active, i.is_bypassed, i.sidechain.name if i.sidechain else None, insert_state_hash(i))
-            for i in trk.inserts
-        },
-        "sends": {
-            s.slot: (s.destination.name if s.destination else None, _format_db(s.volume_db), s.is_pre_fader, s.is_muted, s.is_active)
-            for s in trk.sends
-        },
-    }
+def _json_safe(val: Any) -> Any:
+    if isinstance(val, float) and not math.isfinite(val):
+        return "-inf" if val < 0 else ("inf" if val > 0 else "nan")
+    if isinstance(val, tuple):
+        return [_json_safe(v) for v in val]
+    if isinstance(val, list):
+        return [_json_safe(v) for v in val]
+    if isinstance(val, dict):
+        return {k: _json_safe(v) for k, v in val.items()}
+    return val
 
 
 def _cmd_diff(args: argparse.Namespace) -> int:
-    sa, sb = PtxSession.open(args.base_ptx), PtxSession.open(args.target_ptx)
-    ta = {t.name: _track_sig(t) for t in sa.tracks}
-    tb = {t.name: _track_sig(t) for t in sb.tracks}
+    sdiff = diff_ptx_sessions(args.base_ptx, args.target_ptx)
     changed = {
-        nm: {k: {"before": ta[nm][k], "after": tb[nm][k]} for k in ta[nm] if ta[nm][k] != tb[nm][k]}
-        for nm in sorted(set(ta) & set(tb)) if ta[nm] != tb[nm]
+        nm: {k: {"before": _json_safe(va), "after": _json_safe(vb)} for k, (va, vb) in fields.items()}
+        for nm, fields in sorted(sdiff.changed_tracks.items())
     }
     chunks = [
         {"type": f"0x{d.tag:04x}", "delta": d.delta_bytes}
         for d in diff_ptx_chunks(args.base_ptx, args.target_ptx)
     ]
     report = {
-        "added_tracks": sorted(set(tb) - set(ta)),
-        "removed_tracks": sorted(set(ta) - set(tb)),
+        "added_tracks": sorted(sdiff.added_tracks),
+        "removed_tracks": sorted(sdiff.removed_tracks),
         "changed_tracks": changed,
         "changed_chunks": chunks,
+        "info_changes": {k: {"before": _json_safe(va), "after": _json_safe(vb)} for k, (va, vb) in sdiff.info_changes.items()},
+        "added_buses": list(sdiff.added_buses),
+        "removed_buses": list(sdiff.removed_buses),
+        "added_markers": list(sdiff.added_markers),
+        "removed_markers": list(sdiff.removed_markers),
+        "tempo_changed": sdiff.tempo_changed,
+        "meter_changed": sdiff.meter_changed,
+        "key_signatures_changed": sdiff.key_signatures_changed,
     }
     if args.json:
-        print(json.dumps(report, indent=2))
+        print(json.dumps(report, indent=2, allow_nan=False))
         return 0
     print(f"Added: {report['added_tracks']} | Removed: {report['removed_tracks']} | Modified tracks: {len(changed)}")
     for nm, fields in changed.items():
@@ -248,31 +238,26 @@ def _resolve_recipe_color_index(op: Mapping[str, Any], colors_by_track_lc: Mappi
     return parse_color_index(op[key])
 
 
-def _build_add_track_requests(
-    base_sess: PtxSession, add_ops: Sequence[Mapping[str, Any]],
-) -> tuple[OfflineNonAudioTrackRequest, ...]:
-    colors_lc = {t.name.lower(): t.color_index for t in base_sess.tracks}
-    out: list[OfflineNonAudioTrackRequest] = []
+def _apply_add_track_recipe_ops(
+    ed: PtxSessionEditor, add_ops: Sequence[Mapping[str, Any]], colors_lc: dict[str, int],
+) -> None:
     for op in add_ops:
         c_idx = _resolve_recipe_color_index(op, colors_lc)
         resolved_color = 0xFFFE if c_idx is None else c_idx
         colors_lc[str(op["track"]).lower()] = resolved_color
-        out.append(
-            OfflineNonAudioTrackRequest(
-                track_name=op["track"],
-                track_type=op["track_type"],
-                channels=op.get("channels"),
-                track_format=op.get("format"),
-                parent_folder_name=op.get("parent_folder"),
-                output_bus_name=op.get("output"),
-                color_index=resolved_color,
-                is_folder_open=bool(op.get("is_folder_open", True)),
-                insert_before=op.get("insert_before"),
-                insert_after=op.get("insert_after"),
-                folder_position="start" if op.get("folder_position") is None else op["folder_position"],
-            )
+        ed.add_track(
+            op["track"],
+            track_type=op["track_type"],
+            channels=op.get("channels"),
+            format=op.get("format"),
+            output=op.get("output"),
+            folder=op.get("parent_folder"),
+            before=op.get("insert_before"),
+            after=op.get("insert_after"),
+            folder_position="start" if op.get("folder_position") is None else op["folder_position"],
+            color=resolved_color,
+            is_folder_open=bool(op.get("is_folder_open", True)),
         )
-    return tuple(out)
 
 
 def _apply_recipe(source_path: Path, recipe: dict[str, Any]) -> tuple[bytes, list[str]]:
@@ -292,24 +277,14 @@ def _apply_recipe(source_path: Path, recipe: dict[str, Any]) -> tuple[bytes, lis
             donor_cache[key] = PtxSession.open(p)
         return donor_cache[key]
 
-    add_ops = recipe.get("add_tracks", ())
-    if add_ops:
-        extra = _build_add_track_requests(base_sess, add_ops)
-        req = OfflinePtxWriteRequest(
-            sample_rate=base_sess.info.sample_rate or 48000, bit_depth=base_sess.info.bit_depth or 24,
-            extra_tracks=extra, deselect_all_tracks=bool(recipe.get("deselect_all_tracks", True)),
-        )
-        raw, _ = build_offline_ptx_bytes(raw, req)
-
     slot_a_trims: dict[str, float] = {}
-    sess = PtxSession.from_bytes(raw)
-    with sess.edit() as ed:
+    with base_sess.edit() as ed:
         _apply_editor_recipe_ops(ed, recipe, _donor, slot_a_trims)
+        if recipe.get("deselect_all_tracks", False):
+            ed.deselect_all_tracks()
+        for tname, trim_db in slot_a_trims.items():
+            ed.track(tname).set_slot_a_trim(trim_db)
         out_bytes = ed.to_bytes()
-    if recipe.get("deselect_all_tracks") and not add_ops:
-        out_bytes, _ = patch_deselect_all_tracks(out_bytes)
-    if slot_a_trims:
-        out_bytes, _ = patch_slot_a_trim_gains(out_bytes, slot_a_trims)
     return out_bytes, orig_warnings
 
 
@@ -344,7 +319,7 @@ def _apply_track_recipe_op(
     if "inactive" in op:
         tr.set_inactive(bool(op["inactive"]))
     if "input" in op:
-        tr.clear_input() if op["input"] is None else tr.set_input(op["input"])
+        tr.set_input(op["input"])
     if "output" in op:
         tr.set_output(op["output"])
     move_before = op.get("move_before")
@@ -373,9 +348,11 @@ def _apply_editor_recipe_ops(
         ed.add_bus(b["name"], format=b.get("format", "Stereo"))
     for b in recipe.get("rename_buses", ()):
         ed.rename_bus(b["old_name"], b["new_name"])
+    colors_lc = {t.name.lower(): t.color_index for t in ed.session.tracks}
+    if add_ops := recipe.get("add_tracks"):
+        _apply_add_track_recipe_ops(ed, add_ops, colors_lc)
     if win := recipe.get("window_view"):
         ed.set_window_view(active_window=win.get("active_window"), edit_scroll_y=win.get("edit_scroll_y"))
-    colors_lc = {t.name.lower(): t.color_index for t in ed.session.tracks}
     for op in recipe.get("tracks", ()):
         _apply_track_recipe_op(ed, op, colors_lc, slot_a_trims)
     for op in recipe.get("sends", ()):
@@ -449,9 +426,14 @@ def _validate_recipe(raw_recipe: Any) -> dict[str, Any]:
 
 def _cmd_patch(args: argparse.Namespace) -> int:
     src: Path = args.source_ptx
-    recipe = _validate_recipe(json.loads(args.recipe_json.read_text(encoding="utf-8")))
+    recipe_text = read_file_bounded(args.recipe_json, max_bytes=16 * 1024 * 1024, label="Recipe JSON").decode("utf-8")
+    if exceeds_json_depth(recipe_text, 128):
+        raise PtxValidationError("Recipe JSON exceeds maximum nesting depth (128)")
+    recipe = _validate_recipe(json.loads(recipe_text))
     suffix = args.suffix or recipe.get("suffix") or args.recipe_json.stem
     dst: Path = args.out if args.out is not None else src.parent / f"{src.stem}_{_slugify(str(suffix))}{src.suffix}"
+    if is_unsafe_local_path(dst):
+        raise PtxValidationError(f"Refusing to write unsafe or network path: {dst}")
     if dst.resolve() == src.resolve():
         raise ValueError(f"Refusing to overwrite source file in place: {src}")
     if dst.exists() and not args.overwrite_derived:
@@ -467,7 +449,7 @@ def _cmd_patch(args: argparse.Namespace) -> int:
     if new_warnings:
         raise RuntimeError(f"Post-patch re-parse emitted new warnings: {new_warnings}")
 
-    dst.parent.mkdir(parents=True, exist_ok=True)
+    _ensure_safe_output_parent(dst)
     atomic_write_bytes(dst, patched)
     after_sha = _sha256_file(src)
     if before_sha != after_sha:
@@ -480,6 +462,8 @@ def _cmd_patch(args: argparse.Namespace) -> int:
 def _cmd_decrypt(args: argparse.Namespace) -> int:
     src: Path = args.ptx_path
     dst: Path = args.out
+    if is_unsafe_local_path(dst):
+        raise PtxValidationError(f"Refusing to write unsafe or network path: {dst}")
     if dst.resolve() == src.resolve():
         raise ValueError(f"Refusing to overwrite source session in place: {src}")
     raw = read_file_bounded(src, label=".ptx file")
@@ -487,7 +471,7 @@ def _cmd_decrypt(args: argparse.Namespace) -> int:
         dec, _delta, _be = decrypt_pt_legacy(raw)
     else:
         dec, _delta = decrypt_ptx(raw)
-    dst.parent.mkdir(parents=True, exist_ok=True)
+    _ensure_safe_output_parent(dst)
     atomic_write_bytes(dst, dec)
     print(f"Wrote decrypted session ({len(dec)} bytes) to: {dst}")
     return 0

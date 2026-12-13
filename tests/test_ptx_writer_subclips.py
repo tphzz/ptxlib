@@ -7,7 +7,6 @@ from pathlib import Path
 import pytest
 
 from ptxlib import (
-    AudioFileWriteSpec,
     OfflineAudioTrackRequest,
     OfflineClipSpec,
     OfflineFadeRequest,
@@ -15,9 +14,8 @@ from ptxlib import (
     PtxSession,
     PtxValidationError,
     build_offline_ptx_bytes,
-    decrypt_ptx,
-    validate_index_0002,
 )
+from ptxlib.lowlevel import AudioFileWriteSpec, decrypt_ptx, validate_index_0002
 from test_ptx_writer import _build_clean_template_ptxt
 
 
@@ -162,13 +160,10 @@ def test_offline_ptx_writer_rejects_overlapping_or_out_of_order_subclips():
 
 def test_offline_ptx_and_patcher_deselect_all_tracks():
     import struct
-    from ptxlib import (
-        OfflineNonAudioTrackRequest,
-        PtxPatchBuilder,
-        patch_deselect_all_tracks,
-    )
-    from ptxlib._document import iter_mixer_strips
-    from ptxlib.codec import decrypt_ptx, encrypt_ptx, find_subchunk_spans, iter_top_chunks
+    from ptxlib import OfflineNonAudioTrackRequest, PtxPatchBuilder
+    from ptxlib.patches import patch_deselect_all_tracks
+    from ptxlib._patching.document import iter_mixer_strips
+    from ptxlib._core.codec import decrypt_ptx, encrypt_ptx, find_subchunk_spans, iter_top_chunks
 
     tpl = _build_clean_template_ptxt()
     kik_folder_uuid = PtxSession.from_bytes(tpl).track_by_name("KIK").uuid_braced
@@ -247,8 +242,8 @@ def test_offline_ptx_and_patcher_deselect_all_tracks():
 
 def test_safe_2015_primary_offset_guards_short_old_and_nonzero_u32():
     import struct
-    from ptxlib.patch_tracks import _safe_2015_primary_offset
-    from ptxlib.writer_primitives import build_zchunk
+    from ptxlib._patching.tracks import _safe_2015_primary_offset
+    from ptxlib._writing.primitives import build_zchunk
 
     sub_2038 = build_zchunk(0x2038, build_zchunk(0x2037, b"", version=1) + b"\x00", version=1)
     fend = 9 + len(sub_2038)

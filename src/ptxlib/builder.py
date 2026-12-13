@@ -21,16 +21,17 @@ from pathlib import Path
 import shutil
 import tempfile
 from typing import Any, Literal
-import uuid
 
-from ._document import PtxBuffer
-from .aax_catalog import AaxPluginCatalog, AaxPluginVariant
-from .bwf_media import read_bwf_metadata
-from .codec import atomic_write_bytes, is_safe_basename, is_unsafe_local_path, read_file_bounded
+from ._patching.document import PtxBuffer
+from ._core.aax_catalog import AaxPluginCatalog, AaxPluginVariant
+from ._core.audio_media import probe_audio_write_spec
+from ._core.codec import exceeds_json_depth
+from ._core.io import atomic_write_bytes, is_safe_basename, is_unsafe_local_path, read_file_bounded
 from .diagnostics import relink_check, verify_directory_0002
 from .editor import BusHandle
-from .models import (
+from ._core.models import (
     FPS_CODE_MAP,
+    AudioFileWriteSpec,
     PtxBusRequest,
     PtxClipLoop,
     PtxCorruptFileError,
@@ -51,10 +52,10 @@ from .models import (
     PtxValidationError,
 )
 from .patch_builder import PtxPatchBuilder
-from .stock_plugins import StockPluginSpec
-from .tfx_presets import AaxPresetLibrary, TfxPreset
-from .timeline import PtxTimeline, TimelineOverrideProxy
-from .units import (
+from ._core.stock_plugins import StockPluginSpec
+from ._core.tfx_presets import AaxPresetLibrary, TfxPreset
+from ._parsing.timeline import PtxTimeline, TimelineOverrideProxy
+from ._core.units import (
     ColorSpec,
     FpsSpec,
     KeySpec,
@@ -62,7 +63,6 @@ from .units import (
     PullSpec,
     SlotSpec,
     TimeSpec,
-    _timecode_to_seconds,
     build_sequential_meter_events,
     format_key_signature,
     normalize_timebase,
@@ -74,8 +74,8 @@ from .units import (
     parse_record_mode_code,
     parse_time_to_samples,
     parse_time_to_ticks,
+    timecode_to_seconds,
 )
-from .wav_probe import probe_audio_header
 from .writer import (
     OfflineAudioTrackRequest,
     OfflineClipSpec,
@@ -86,9 +86,8 @@ from .writer import (
     OfflinePtxWriteRequest,
     build_offline_ptx_buffer,
 )
-from .writer_blueprints import resolve_track_format_codes
-from .writer_media_mutations import AudioFileWriteSpec
-from .writer_skeleton import create_blank_ptx_decrypted
+from ._writing.blueprints import resolve_track_format_codes
+from ._writing.skeleton import create_blank_ptx_decrypted
 
 
 class _UnsetType:
@@ -110,67 +109,46 @@ def _probe_disk_audio_spec(
     default_ch: int,
     allow_missing: bool = False,
 ) -> AudioFileWriteSpec:
-    if is_unsafe_local_path(path):
-        raise PtxValidationError(f"Refusing to probe unsafe or network audio path: {path}")
-    exists = path.is_file()
-    if not exists:
-        if not allow_missing:
-            raise FileNotFoundError(f"Audio file not found: {path}")
-        return AudioFileWriteSpec(
-            filename=path.name, sample_rate=default_sr, channels=default_ch,
-            bit_depth=default_bd, length_samples=max(1, default_sr),
-            file_id8=uuid.uuid4().bytes[:8], smpte_umid32=b"\x00" * 32, filetime_u64=0,
-        )
-    bwf = read_bwf_metadata(path) if path.suffix.lower() in (".wav", ".bwf") else None
-    if bwf is not None:
-        sr, ch, bd, frames = bwf.sample_rate, bwf.channels, bwf.bit_depth, bwf.length_samples
-        file_id8 = bwf.file_id8 if len(bwf.file_id8) == 8 else uuid.uuid4().bytes[:8]
-        umid32 = bwf.smpte_umid32 if len(bwf.smpte_umid32) == 32 else (b"\x00" * 32)
-        filetime = bwf.minf_filetime if bwf.minf_filetime > 0 else (int(path.stat().st_mtime) + 11_644_473_600) * 10_000_000
-        return AudioFileWriteSpec(
-            filename=path.name, sample_rate=sr, channels=ch, bit_depth=bd,
-            length_samples=max(1, frames), file_id8=file_id8,
-            smpte_umid32=umid32, filetime_u64=filetime,
-            bwf_time_reference=bwf.bwf_time_reference,
-        )
-    try:
-        hdr = probe_audio_header(path)
-    except OSError as exc:
-        if not allow_missing:
-            raise PtxValidationError(f"Could not read audio file {path}: {exc}") from exc
-        hdr = None
-    if hdr is None and path.suffix.lower() in (".wav", ".bwf", ".aif", ".aiff", ".aifc") and not allow_missing:
-        raise PtxValidationError(f"Malformed or unsupported audio header: {path}")
-    sr, ch, bd, frames = hdr if hdr is not None else (default_sr, default_ch, default_bd, default_sr)
-    filetime = (int(path.stat().st_mtime) + 11_644_473_600) * 10_000_000
-    return AudioFileWriteSpec(
-        filename=path.name, sample_rate=sr, channels=ch, bit_depth=bd,
-        length_samples=max(1, frames), file_id8=uuid.uuid4().bytes[:8],
-        smpte_umid32=b"\x00" * 32, filetime_u64=filetime,
+    spec, _bwf = probe_audio_write_spec(
+        path,
+        default_sr=default_sr,
+        default_bd=default_bd,
+        default_ch=default_ch,
+        allow_missing=allow_missing,
+        require_positive_frames=False,
     )
+    return spec
 
 
 def _validate_and_order_track_clips(track_name: str, clips: Sequence[OfflineClipSpec]) -> tuple[OfflineClipSpec, ...]:
-    """Sort track placements chronologically and reject conflicting overlap-priority ordering."""
+    """Sort track placements chronologically in O(C log C) and reject all overlapping clip intervals."""
     if len(clips) <= 1:
         return tuple(clips)
-    for idx, earlier in enumerate(clips):
-        e_start = earlier.timeline_start_sample
-        e_end = e_start + earlier.length_samples
-        for later in clips[idx + 1 :]:
-            l_start = later.timeline_start_sample
-            l_end = l_start + later.length_samples
-            if l_start == e_start:
+    indexed = sorted(enumerate(clips), key=lambda item: (item[1].timeline_start_sample, item[0]))
+    prev_decl, prev_clip = indexed[0]
+    prev_start = prev_clip.timeline_start_sample
+    prev_end = prev_start + prev_clip.length_samples
+    for decl_idx, clip in indexed[1:]:
+        c_start = clip.timeline_start_sample
+        c_end = c_start + clip.length_samples
+        if c_start == prev_start:
+            raise PtxValidationError(
+                f"Track {track_name!r}: conflicting clips share identical start_sample {c_start}"
+            )
+        if c_start < prev_end:
+            if prev_decl > decl_idx:
                 raise PtxValidationError(
-                    f"Track {track_name!r}: conflicting clips share identical start_sample {e_start}"
+                    f"Track {track_name!r}: clip {prev_clip.clip_base_name!r} [{prev_start}, {prev_end}) "
+                    f"overlaps earlier-declared clip {clip.clip_base_name!r} [{c_start}, {c_end}) "
+                    "in reverse chronological order; overlapping audio clips on the same playlist are not supported"
                 )
-            if l_start < e_start and l_end > e_start:
-                raise PtxValidationError(
-                    f"Track {track_name!r}: clip {later.clip_base_name!r} [{l_start}, {l_end}) "
-                    f"overlaps earlier-declared clip {earlier.clip_base_name!r} [{e_start}, {e_end}) "
-                    "in reverse chronological order; add overlapping clips in chronological start order"
-                )
-    return tuple(sorted(clips, key=lambda c: c.timeline_start_sample))
+            raise PtxValidationError(
+                f"Track {track_name!r}: overlapping audio clips [{prev_start}, {prev_end}) and [{c_start}, {c_end}) "
+                "are not supported on the same playlist"
+            )
+        if c_end >= prev_end:
+            prev_decl, prev_clip, prev_start, prev_end = decl_idx, clip, c_start, c_end
+    return tuple(clip for _, clip in indexed)
 
 
 @dataclass(frozen=True, slots=True)
@@ -625,6 +603,8 @@ class PtxSessionSpec:
     @classmethod
     def from_json(cls, text: str) -> PtxSessionSpec:
         """Parse a :class:`PtxSessionSpec` from a JSON string."""
+        if exceeds_json_depth(text, 128):
+            raise PtxValidationError("PtxSessionSpec JSON exceeds maximum nesting depth (128)")
         try:
             loaded = json.loads(text)
         except json.JSONDecodeError as exc:
@@ -720,7 +700,7 @@ class PtxSessionBuilder:
 
     def _start_seconds(self) -> float:
         try:
-            return _timecode_to_seconds(self.start_timecode, self._fps_rate(), start_seconds=0.0)
+            return timecode_to_seconds(self.start_timecode, self._fps_rate(), start_seconds=0.0)
         except PtxValidationError:
             return 0.0
 
@@ -1244,8 +1224,7 @@ class PtxSessionBuilder:
             session_dir=session_dir if session_dir is not None else Path("."),
         )
 
-    def _apply_builder_post_patches_on_buffer(self, ptx_buf: PtxBuffer) -> PtxBuffer:
-        pb = PtxPatchBuilder.from_buffer(ptx_buf)
+    def _queue_builder_post_patches(self, pb: PtxPatchBuilder) -> None:
         if len(self.tempo_events) > 1:
             pb.set_tempo_map(self.tempo_events)
         if len(self.meter_events) > 1:
@@ -1277,10 +1256,6 @@ class PtxSessionBuilder:
                 pb.set_plugin_automation(tr.name, slot, pid, pts, param_name=pname, param_index=pidx, timebase=tb)
             for pl_nm in tr.playlists:
                 pb.add_playlist(tr.name, pl_nm)
-        if not pb.has_pending_changes:
-            return ptx_buf
-        out_buf, _summary = pb.build_buffer(validate=True)
-        return out_buf
 
     def _build_bytes(self, *, session_dir: Path | None = None) -> bytes:
         plain, delta, k0 = create_blank_ptx_decrypted(
@@ -1290,10 +1265,11 @@ class PtxSessionBuilder:
             key_signatures=self.key_signatures, pull_code=self.pull_code, main_out_name=self.main_out,
             buses=self._buses, io_preset=self.io_preset, loop_playback=self.loop_playback, record_mode=self.record_mode,
         )
-        mid_buf, _res = build_offline_ptx_buffer(
-            PtxBuffer(plain, delta, k0), self._build_write_request(session_dir=session_dir),
+        final_buf, _res = build_offline_ptx_buffer(
+            PtxBuffer(plain, delta, k0),
+            self._build_write_request(session_dir=session_dir),
+            extra_patch_hook=self._queue_builder_post_patches,
         )
-        final_buf = self._apply_builder_post_patches_on_buffer(mid_buf)
         return final_buf.to_encrypted()
 
     def to_bytes(self) -> bytes:
@@ -1355,7 +1331,7 @@ class PtxSessionBuilder:
                 details = "; ".join(f"{i.filename}: {i.detail}" for i in relink_rep.issues)
                 raise PtxValidationError(f"Staged bundle failed relink_check: {details}")
             os.replace(tmp_dir, out_dir)
-        except Exception:
+        except BaseException:
             shutil.rmtree(tmp_dir, ignore_errors=True)
             raise
         return {

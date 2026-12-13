@@ -1,3 +1,3 @@
-"""Central version definition for ``ptxlib``."""
+"""Package version for ``ptxlib``."""
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"

@@ -6,13 +6,11 @@ import struct
 
 import pytest
 
-from ptxlib import (
-    MAX_GROUP_ID,
-    PtxSession,
+from ptxlib import PtxSession
+from ptxlib.constants import MAX_GROUP_ID
+from ptxlib.lowlevel import decrypt_ptx, encrypt_ptx, group_id_to_label
+from ptxlib.patches import (
     apply_atomic_ptx_patch,
-    decrypt_ptx,
-    encrypt_ptx,
-    group_id_to_label,
     patch_add_group,
     patch_clear_track_inputs,
     patch_clip_gains,
@@ -21,7 +19,7 @@ from ptxlib import (
     patch_track_volumes,
 )
 from ptxlib.lowlevel import find_subchunks
-from ptxlib.models import PTX_MAGIC, UUID_PREFIX
+from ptxlib._core.models import PTX_MAGIC, UUID_PREFIX
 
 
 def _zchunk(tag: int, body: bytes, version: int = 1) -> bytes:
@@ -404,7 +402,7 @@ def test_patchers_reject_nan_inf_shared_clip_conflict_and_group_errors():
 
 
 def test_clip_gain_shared_curve_multipoint_zero_legacy_and_missing_2637():
-    from ptxlib import validate_index_0002
+    from ptxlib.lowlevel import validate_index_0002
     from ptxlib.lowlevel import splice_top_chunk
 
     raw = _build_synthetic_ptx()
@@ -477,7 +475,8 @@ def test_clip_gain_shared_curve_multipoint_zero_legacy_and_missing_2637():
 
 
 def test_patch_clear_track_inputs_shrinks_enclosing_261b_and_aligns_trailing_chunk():
-    from ptxlib import patch_clear_track_inputs, validate_index_0002
+    from ptxlib.lowlevel import validate_index_0002
+    from ptxlib.patches import patch_clear_track_inputs
 
     raw = _build_synthetic_ptx()
     cleared, meta = patch_clear_track_inputs(raw, ["Kick", "Snare"])

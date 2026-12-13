@@ -10,16 +10,18 @@ import wave
 import pytest
 
 from ptxlib import (
-    AudioFileWriteSpec,
     OfflineAudioTrackRequest,
     OfflineGroupRequest,
     OfflinePtxWriteRequest,
     PtxSession,
+    write_offline_ptx_session,
+)
+from ptxlib.lowlevel import (
+    AudioFileWriteSpec,
     decrypt_ptx,
     encrypt_ptx,
     generate_ptx_uuid,
     validate_index_0002,
-    write_offline_ptx_session,
 )
 from ptxlib.lowlevel import (
     PtxIndex0002,
@@ -35,8 +37,8 @@ from ptxlib.lowlevel import (
     serialize_folder_tree_210c,
     serialize_index_0002,
 )
-from ptxlib.models import PTX_MAGIC
-from ptxlib.writer_blueprints import (
+from ptxlib._core.models import PTX_MAGIC
+from ptxlib._writing.blueprints import (
     build_audio_file_entry_1003,
     build_audio_mixer_strip_261c,
     build_audio_ui_entry_2589,
@@ -48,8 +50,8 @@ from ptxlib.writer_blueprints import (
     build_volume_table_0f3d,
     build_whole_file_clip_2629,
 )
-from ptxlib.writer_chunks import serialize_directory_tree_103a
-from ptxlib.writer_track_mutations import (
+from ptxlib._writing.chunks import serialize_directory_tree_103a
+from ptxlib._writing.track_mutations import (
     NewAudioTrackSpec,
     TrackSlotOp,
     mutate_202b_groups_for_track_map,
@@ -311,7 +313,7 @@ def _build_clean_template_ptxt(
 
 def test_structured_builders_are_blob_free_and_validate_inputs():
     import inspect
-    from ptxlib import writer_blueprints as wb
+    from ptxlib._writing import blueprints as wb
 
     src = inspect.getsource(wb)
     assert "b64decode" not in src and "zlib.decompress" not in src
@@ -375,7 +377,7 @@ def test_mutate_202b_remaps_members_and_vca_indices_and_210c_adds_empty_folders(
     )
     # Delete index 1, insert 1 track after 0 -> old 0->0, 2->3, 3->4 (new total 5)
     mut = mutate_202b_groups_for_track_map(c202b, {0: 0, 2: 3, 3: 4}, new_track_count=5)
-    from ptxlib.parser import split_202b
+    from ptxlib._parsing.parser import split_202b
     edit_l, mix_l, _ = split_202b(mut)
     assert len(edit_l) == 3 and len(mix_l) == 1
 
@@ -659,10 +661,8 @@ def test_template_with_preexisting_audio_append_and_delete(tmp_path: Path):
     dec_del, _ = decrypt_ptx(res_del.ptx_path.read_bytes())
     assert validate_index_0002(dec_del) is True
     c2624_del = next(c.raw for c in iter_top_chunks(dec_del, strict=True) if c.tag == 0x2624)
-    from ptxlib.codec import find_zchunk_offset, read_zchunk_at, walk_sequential_zchunks
-    from ptxlib.writer_track_mutations import (
-        extract_261c_playlist_indices as _extract_261c_playlist_indices,
-    )
+    from ptxlib._core.codec import find_zchunk_offset, read_zchunk_at, walk_sequential_zchunks
+    from ptxlib._writing.track_mutations import extract_261c_playlist_indices as _extract_261c_playlist_indices
     strips_del, _ = walk_sequential_zchunks(c2624_del, 13, struct.unpack_from("<I", c2624_del, 9)[0])
     audio_pl_indices = []
     audio_view_ordinals = []
@@ -681,15 +681,15 @@ def test_template_with_preexisting_audio_append_and_delete(tmp_path: Path):
 
 def test_playlist_ownership_non_audio_collisions_and_alt_playlist_strides():
     """Deleting non-Audio tracks spares Audio playlists; alternate 0x261C playlists remap u16/u32 strides."""
-    from ptxlib.codec import read_zchunk_at as _read_zchunk_at
-    from ptxlib.writer_chunks import serialize_lane_1052
-    from ptxlib.writer_media_mutations import (
+    from ptxlib._core.codec import read_zchunk_at as _read_zchunk_at
+    from ptxlib._writing.chunks import serialize_lane_1052
+    from ptxlib._writing.media_mutations import (
         _parse_playlist_1014_meta,
         _remap_playlist_1014_lanes,
         mutate_0f3d_volumes,
         plan_existing_media_survival,
     )
-    from ptxlib.writer_track_mutations import (
+    from ptxlib._writing.track_mutations import (
         _remap_261c_strip_indices,
         extract_261c_playlist_indices as _extract_261c_playlist_indices,
     )
@@ -743,9 +743,8 @@ def test_playlist_ownership_non_audio_collisions_and_alt_playlist_strides():
 
 def test_fade_1003_tail_delete_only_shared_audio_and_2519_gap_bytes(tmp_path: Path):
     """Fade-file 0x1003 in 0x1004 tail does not shift indices; delete-only and validation guards hold."""
-    from ptxlib.codec import splice_top_chunk
-    from ptxlib.models import PtxChunk
-    from ptxlib.writer_index import _parse_2519_offsets
+    from ptxlib._core.codec import splice_top_chunk
+    from ptxlib._writing.index import build_index_0002_from_scratch
 
     ptxt = tmp_path / "FadeTpl.ptxt"
     raw_tpl = _build_clean_template_ptxt()
@@ -803,13 +802,15 @@ def test_fade_1003_tail_delete_only_shared_audio_and_2519_gap_bytes(tmp_path: Pa
     c2716 = build_zchunk(0x2716, b"\x00\x00\x00\x00", version=1)
     c251b = build_zchunk(0x251B, b"\x00\x00\x00\x00", version=1)
     fake_2519 = build_zchunk(0x2519, (b"\x00" * 10) + struct.pack("<III", 0, 0, 0) + c2716 + b"\xaa\xbb\xcc\xdd" + c251b, version=9)
-    parsed_2519 = _parse_2519_offsets(fake_2519, PtxChunk(offset=0, version=9, size=len(fake_2519) - 7, tag=0x2519, raw=fake_2519))
-    assert parsed_2519.c2716_offset == 9 + 22
-    assert parsed_2519.c251b_offset == 9 + 22 + len(c2716) + 4
+    fake_dec = (b"\x00" * 0x1F) + fake_2519
+    idx_2519 = build_index_0002_from_scratch(fake_dec)
+    offs_by_path = {tuple(s.tag for s in e.path): [off for o in e.occurrences for off in o.offsets] for e in idx_2519.entries}
+    assert offs_by_path[(0x2519, 0x2716)] == [0x1F + 9 + 22]
+    assert offs_by_path[(0x2519, 0x251B)] == [0x1F + 9 + 22 + len(c2716) + 4]
 
 
 def _build_virgin_template_with_2587_sibling(tmp_path: Path) -> tuple[Path, bytes, int, list]:
-    from ptxlib.writer_primitives import replace_index_0002_chunk
+    from ptxlib._writing.primitives import replace_index_0002_chunk
 
     raw_base = _build_clean_template_ptxt(include_0f3d=False, include_2587=True)
     dec_base, delta = decrypt_ptx(raw_base)
@@ -863,7 +864,7 @@ def _build_virgin_template_with_2587_sibling(tmp_path: Path) -> tuple[Path, byte
 
 def test_virgin_template_synthesis_2587_sibling_shifts_and_top_level_tracks(tmp_path: Path):
     """Virgin template synthesis preserves 0x2587 sibling shifts, canonical chunk order, and index idempotency."""
-    from ptxlib import normalize_ptx_uuid16
+    from ptxlib.lowlevel import normalize_ptx_uuid16
 
     virgin_ptxt, dec_base, _delta, _top = _build_virgin_template_with_2587_sibling(tmp_path)
     wav = _write_wav(tmp_path / "Lead.wav", 48000, 1, frames=4800)
@@ -913,9 +914,9 @@ def test_virgin_template_synthesis_2587_sibling_shifts_and_top_level_tracks(tmp_
 def test_hidden_track_order_mono_bus_mirror_and_writer_validation_guards(tmp_path: Path):
     """Hidden tracks retain visible_order=0, mono 0x485E emits (2, 2), and invalid write requests raise."""
     from ptxlib import PtxUnsupportedTemplateError, PtxValidationError
-    from ptxlib.codec import find_subchunks
+    from ptxlib._core.codec import find_subchunks
     from ptxlib.lowlevel import OutputBusSpec
-    from ptxlib.writer_track_mutations import (
+    from ptxlib._writing.track_mutations import (
         mutate_2519_tracks,
         parse_2519_sections as _parse_2519_sections,
     )
@@ -1001,7 +1002,7 @@ def test_hidden_track_order_mono_bus_mirror_and_writer_validation_guards(tmp_pat
 def test_verify_written_buffer_baseline_warnings_and_corrupt_0002(tmp_path: Path, monkeypatch):
     """_verify_written_buffer ignores baseline warnings, fails on new warnings, and rejects corrupt 0x0002."""
     from ptxlib import PtxCorruptFileError, writer as writer_mod
-    from ptxlib._document import PtxBuffer
+    from ptxlib._patching.document import PtxBuffer
     from ptxlib.writer import _verify_written_buffer
 
     virgin_ptxt, _dec_base, _delta, _top = _build_virgin_template_with_2587_sibling(tmp_path)
@@ -1027,14 +1028,14 @@ def test_verify_written_buffer_baseline_warnings_and_corrupt_0002(tmp_path: Path
     raw_ok = res.ptx_path.read_bytes()
     dec_ok, delta_ok = decrypt_ptx(raw_ok)
 
-    orig_session_cls = writer_mod.PtxSession
+    orig_session_cls = writer_mod.ParsedPtxSession
 
     class _WarnSession(orig_session_cls):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
             self.warnings.append("Pre-existing tempo warning")
 
-    monkeypatch.setattr(writer_mod, "PtxSession", _WarnSession)
+    monkeypatch.setattr(writer_mod, "ParsedPtxSession", _WarnSession)
     _verify_written_buffer(
         PtxBuffer.from_encrypted(raw_ok),
         expected_track_count=len(sess_ok.tracks), created_names=[t.name for t in sess_ok.tracks],
@@ -1048,7 +1049,7 @@ def test_verify_written_buffer_baseline_warnings_and_corrupt_0002(tmp_path: Path
             expected_audio_file_count=1, expected_clip_count=2, expected_playlist_count=len(sess_ok.playlists),
             baseline_warnings=(),
         )
-    monkeypatch.setattr(writer_mod, "PtxSession", orig_session_cls)
+    monkeypatch.setattr(writer_mod, "ParsedPtxSession", orig_session_cls)
 
     bad_idx_dec = bytearray(dec_ok)
     struct.pack_into("<I", bad_idx_dec, 0x1B, 0x1F)
@@ -1064,9 +1065,9 @@ def test_output_bus_260e_root_and_mono_subpath_resolution():
     from types import SimpleNamespace
 
     from ptxlib.lowlevel import OutputBusSpec
-    from ptxlib.codec import find_subchunks
-    from ptxlib.models import PtxSignalPath
-    from ptxlib.writer_specs import resolve_output_bus as _resolve_output_bus
+    from ptxlib._core.codec import find_subchunks
+    from ptxlib._core.models import PtxSignalPath
+    from ptxlib._writing.specs import resolve_output_bus as _resolve_output_bus
 
     bus_uid = generate_ptx_uuid()
     parent_uid = generate_ptx_uuid()
@@ -1120,7 +1121,7 @@ def test_output_bus_260e_root_and_mono_subpath_resolution():
 def test_offline_ptx_audio_waveform_view_pan_lfe_and_clip_gain_breakpoint(tmp_path: Path):
     """Audio tracks default to waveform 0x2589, stereo pan/LFE stay signed, and 0x2637 uses clip start_sample."""
     from ptxlib import OfflineClipSpec, OfflineNonAudioTrackRequest, PtxValidationError
-    from ptxlib.codec import find_subchunks, parse_control_curve
+    from ptxlib._core.codec import find_subchunks, parse_control_curve
 
     assert len(build_audio_ui_entry_2589(track_type=" audio ")) == 271
     assert len(build_audio_ui_entry_2589(track_type=" midi ")) == 273
@@ -1202,8 +1203,9 @@ def test_offline_ptx_audio_waveform_view_pan_lfe_and_clip_gain_breakpoint(tmp_pa
 
 def test_synthesized_2587_and_271b_audio_state_patching(tmp_path: Path):
     """Synthesizing missing 0x2587 emits waveform/notes/volume by track type and patches 271/273 B cleanly."""
-    from ptxlib import OfflineNonAudioTrackRequest, patch_track_states
-    from ptxlib.codec import find_subchunks
+    from ptxlib import OfflineNonAudioTrackRequest
+    from ptxlib.patches import patch_track_states
+    from ptxlib._core.codec import find_subchunks
 
     no_ui_ptxt = tmp_path / "NoUI.ptxt"
     no_ui_ptxt.write_bytes(_build_clean_template_ptxt(include_2587=False))
@@ -1259,8 +1261,8 @@ def test_synthesized_2587_and_271b_audio_state_patching(tmp_path: Path):
 def test_static_clip_gain_record_u64_and_patch_clip_gain_at(tmp_path: Path):
     """_build_static_clip_gain_record handles u64/clamped starts and patch_clip_gain_at anchors at clip.start_sample."""
     from ptxlib import OfflineClipSpec, PtxPatchBuilder
-    from ptxlib.parser_timeline import parse_clip_gain_curves_2637
-    from ptxlib.patcher import _build_2637_chunk, _build_static_clip_gain_record
+    from ptxlib._parsing.parser_timeline import parse_clip_gain_curves_2637
+    from ptxlib._patching.automation import _build_2637_chunk, _build_static_clip_gain_record
 
     big_pos = (1 << 33) + 123
     recs = [
@@ -1303,48 +1305,46 @@ def test_static_clip_gain_record_u64_and_patch_clip_gain_at(tmp_path: Path):
 
 def test_fallback_258a_resize_shift_grow_shrink_and_guards():
     """Headerless 0x2551 fallback shifts post-0x258A siblings on grow/shrink and rejects invalid inputs."""
-    from ptxlib.models import PtxChunk
-    from ptxlib.writer_index import _compute_2587_internal_shift, _fallback_258a_resize_shift
+    from ptxlib._writing.index import _compute_2587_internal_shift
 
-    def _make_2587(a_body: bytes, sib_body: bytes = b"\x00" * 10, *, with_wcount: bool = False) -> PtxChunk:
+    def _make_2587(a_body: bytes, sib_body: bytes = b"\x00" * 10, *, with_wcount: bool = False) -> tuple[bytes, tuple[int, int]]:
         c258a = build_zchunk(0x258A, a_body, version=1)
         c258b = build_zchunk(0x258B, c258a, version=1)
         sib = build_zchunk(0x2586, sib_body, version=1)
         prefix = struct.pack("<I", 2) if with_wcount else b""
         c2551 = build_zchunk(0x2551, prefix + c258b + sib, version=3)
         raw = build_zchunk(0x2587, c2551, version=1)
-        return PtxChunk(offset=0x1000, size=len(raw) - 7, version=1, tag=0x2587, raw=raw)
+        return (b"\x00" * 0x1000) + raw, (0x1000, len(raw) - 7)
 
-    base = _make_2587(b"\x11" * 20)
-    grown = _make_2587(b"\x11" * 36)
-    shrunk = _make_2587(b"\x11" * 8)
-    sib_edited = _make_2587(b"\x11" * 20, sib_body=b"\x00" * 26)
-    wcount_ch = _make_2587(b"\x11" * 36, with_wcount=True)
+    base_buf, base_span = _make_2587(b"\x11" * 20)
+    grown_buf, grown_span = _make_2587(b"\x11" * 36)
+    shrunk_buf, shrunk_span = _make_2587(b"\x11" * 8)
+    sib_buf, sib_span = _make_2587(b"\x11" * 20, sib_body=b"\x00" * 26)
+    wcount_buf, wcount_span = _make_2587(b"\x11" * 36, with_wcount=True)
 
     # Grow (+16): entries inside 0x258A stay unshifted, trailing sibling shifts by +16, outside stays 0
-    sh_grow = _compute_2587_internal_shift([base], [grown])
+    sh_grow = _compute_2587_internal_shift(base_buf, grown_buf, base_span, grown_span)
     assert sh_grow is not None and sh_grow.inner_delta == 16
-    assert sh_grow.adjust(base.offset + 4) == 0
+    assert sh_grow.adjust(base_span[0] + 4) == 0
     assert sh_grow.adjust(sh_grow.list_start - 1) == 0
     assert sh_grow.adjust(sh_grow.list_start) == 16
-    assert sh_grow.adjust(base.offset + len(base.raw) - 1) == 16
-    assert sh_grow.adjust(base.offset + len(base.raw)) == 0
+    assert sh_grow.adjust(base_span[0] + 7 + base_span[1] - 1) == 16
+    assert sh_grow.adjust(base_span[0] + 7 + base_span[1]) == 0
 
     # Shrink (-12): entries inside 0x258A stay 0, trailing sibling shifts by -12
-    sh_shrink = _compute_2587_internal_shift([base], [shrunk])
+    sh_shrink = _compute_2587_internal_shift(base_buf, shrunk_buf, base_span, shrunk_span)
     assert sh_shrink is not None and sh_shrink.inner_delta == -12
     assert sh_shrink.adjust(sh_shrink.list_start - 1) == 0
     assert sh_shrink.adjust(sh_shrink.list_start) == -12
 
     # Guards: zero delta, non-0x258A sibling resize, asymmetric wcount/headerless, missing tags, truncated raw
-    assert _compute_2587_internal_shift([base], [base]) is None
-    assert _compute_2587_internal_shift([base], [sib_edited]) is None
-    assert _compute_2587_internal_shift([base], [wcount_ch]) is None
-    assert _compute_2587_internal_shift([wcount_ch], [grown]) is None
-    truncated = PtxChunk(offset=0x1000, size=4, version=1, tag=0x2587, raw=b"Z\x01\x00\x04\x00\x00\x00")
-    no_258a = PtxChunk(
-        offset=0x1000, size=20, version=1, tag=0x2587,
-        raw=build_zchunk(0x2587, build_zchunk(0x2551, build_zchunk(0x258B, b"\x00" * 6, version=1), version=3), version=1),
-    )
-    assert _fallback_258a_resize_shift(truncated, grown) is None
-    assert _fallback_258a_resize_shift(no_258a, grown) is None
+    assert _compute_2587_internal_shift(base_buf, base_buf, base_span, base_span) is None
+    assert _compute_2587_internal_shift(base_buf, sib_buf, base_span, sib_span) is None
+    assert _compute_2587_internal_shift(base_buf, wcount_buf, base_span, wcount_span) is None
+    assert _compute_2587_internal_shift(wcount_buf, grown_buf, wcount_span, grown_span) is None
+    trunc_raw = b"Z\x01\x00\x04\x00\x00\x00"
+    trunc_buf = (b"\x00" * 0x1000) + trunc_raw
+    no_258a_raw = build_zchunk(0x2587, build_zchunk(0x2551, build_zchunk(0x258B, b"\x00" * 6, version=1), version=3), version=1)
+    no_258a_buf = (b"\x00" * 0x1000) + no_258a_raw
+    assert _compute_2587_internal_shift(trunc_buf, grown_buf, (0x1000, 4), grown_span) is None
+    assert _compute_2587_internal_shift(no_258a_buf, grown_buf, (0x1000, len(no_258a_raw) - 7), grown_span) is None

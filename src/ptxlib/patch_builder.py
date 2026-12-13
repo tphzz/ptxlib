@@ -4,19 +4,19 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 import copy
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, ClassVar, Literal, Self, TypeVar
+from typing import Any, Literal, Self, TypeVar
 
-from ._document import UNSET as _UNSET, PtxBuffer, resolve_track, validate_decrypted_ptx_pair
-from .aax_catalog import AaxPluginCatalog
-from .codec import atomic_write_bytes, read_file_bounded
-from .models import (
+from ._patching.document import UNSET as _UNSET, PtxBuffer, resolve_track, validate_decrypted_ptx_pair
+from ._core.aax_catalog import AaxPluginCatalog
+from ._core.io import atomic_write_bytes, read_file_bounded
+from ._core.models import (
     PatchSummary,
     PtxAutomationPoint,
     PtxBusRequest,
     PtxClipAttributesPatch,
     PtxClipLoop,
-    PtxCorruptFileError,
     PtxGroupAttributes,
     PtxInsertRequest,
     PtxKeySignature,
@@ -32,14 +32,17 @@ from .models import (
     PtxValidationError,
     TrackRef,
 )
-from .patch_automation import (
+from ._patching.automation import (
     patch_add_automation_point_on_buffer,
+    patch_clip_gain_at_on_buffer,
+    patch_clip_gain_curve_at_on_buffer,
     patch_clip_gain_curve_on_buffer,
+    patch_clip_gains_on_buffer,
     patch_plugin_automation_on_buffer,
     patch_send_automation_on_buffer,
     patch_track_automation_on_buffer,
 )
-from .patch_clip_ops import (
+from ._patching.clip_ops import (
     patch_add_playlist_on_buffer,
     patch_clip_loop_on_buffer,
     patch_create_clip_group_on_buffer,
@@ -56,13 +59,18 @@ from .patch_clip_ops import (
     patch_split_with_crossfade_on_buffer,
     patch_trim_clip_on_buffer,
 )
-from .patch_clips import (
+from ._patching.clips import (
     patch_add_fade_on_buffer,
     patch_add_fades_on_buffer,
     patch_clip_attributes_on_buffer,
     patch_rename_clips_on_buffer,
 )
-from .patch_inserts import (
+from ._patching.groups import (
+    patch_add_group_on_buffer,
+    patch_delete_group_on_buffer,
+    patch_modify_group_on_buffer,
+)
+from ._patching.inserts import (
     patch_add_insert_on_buffer,
     patch_clone_insert_on_buffer,
     patch_insert_sidechain_on_buffer,
@@ -70,58 +78,155 @@ from .patch_inserts import (
     patch_remove_insert_on_buffer,
     patch_set_insert_params_on_buffer,
 )
-from .patch_media import (
+from ._patching.layout import (
+    patch_add_tracks_on_buffer,
+    patch_move_track_on_buffer,
+    patch_remove_tracks_on_buffer,
+    patch_reorder_tracks_on_buffer,
+    patch_set_track_folder_on_buffer,
+)
+from ._patching.media import (
     patch_import_audio_on_buffer,
     patch_relink_clip_on_buffer,
 )
-from .patch_midi import (
+from ._patching.midi import (
     patch_add_midi_clip_on_buffer,
     patch_empty_midi_track_on_buffer,
 )
-from .patch_routing import (
+from ._patching.routing import (
     patch_add_buses_on_buffer,
-    patch_move_track_on_buffer,
-    patch_remove_tracks_on_buffer,
+    patch_clear_track_inputs_on_buffer,
     patch_rename_bus_on_buffer,
-    patch_reorder_tracks_on_buffer,
-    patch_set_track_folder_on_buffer,
     patch_track_io_on_buffer,
     patch_track_sends_on_buffer,
     patch_track_user_delay_on_buffer,
 )
-from .patch_session import (
+from ._patching.session import (
     patch_add_marker_on_buffer,
     patch_delete_marker_on_buffer,
     patch_session_settings_on_buffer,
     patch_window_view_on_buffer,
 )
-from .patch_timing import (
+from ._patching.timing import (
     patch_key_signatures_on_buffer,
     patch_meter_map_on_buffer,
     patch_tempo_map_on_buffer,
     patch_timeline_transport_on_buffer,
 )
-from .patch_tracks import (
+from ._patching.tracks import (
     patch_deselect_all_tracks_on_buffer,
     patch_rename_tracks_on_buffer,
     patch_track_states_on_buffer,
-)
-from .patcher import (
-    patch_add_group_on_buffer,
-    patch_clear_track_inputs_on_buffer,
-    patch_clip_gain_at_on_buffer,
-    patch_clip_gains_on_buffer,
-    patch_delete_group_on_buffer,
-    patch_modify_group_on_buffer,
     patch_track_volumes_on_buffer,
 )
-from .plugin_trim import patch_slot_a_trim_gains_on_buffer
-from .tfx_presets import AaxPresetLibrary
-from .units import FpsSpec, KeySpec, PullSpec, SlotSpec
-from .writer_specs import OfflineFadeRequest
+from ._patching.plugin_trim import patch_slot_a_trim_gains_on_buffer
+from ._core.stock_plugins import lookup_stock_plugin
+from ._core.tfx_presets import AaxPresetLibrary, TfxPreset
+from ._core.units import FpsSpec, KeySpec, PullSpec, SlotSpec
+from ._writing.specs import (
+    OfflineAudioTrackRequest,
+    OfflineFadeRequest,
+    OfflineNonAudioTrackRequest,
+)
 
 _K = TypeVar("_K", bound=TrackRef)
 _StepFn = Callable[[PtxBuffer, PatchSummary], None]
+
+
+@dataclass(slots=True)
+class _QueuedStep:
+    run: _StepFn
+    kind: str = "other"
+    payload: Any = None
+
+
+def _can_merge_renames(prev: list[tuple[TrackRef, str]], nxt: list[tuple[TrackRef, str]]) -> bool:
+    prev_targets = {dst.lower() for _, dst in prev}
+    prev_sources = {str(src).lower() if not isinstance(src, int) else f"#{src}" for src, _ in prev}
+    for src, dst in nxt:
+        key = f"#{src}" if isinstance(src, int) and not isinstance(src, bool) else str(src).lower()
+        if key in prev_targets or key in prev_sources or dst.lower() in prev_targets:
+            return False
+    return True
+
+
+def _can_merge_states(
+    prev: list[tuple[TrackRef, Any]], nxt: list[tuple[TrackRef, Any]],
+) -> bool:
+    prev_refs = {str(r).lower() if not isinstance(r, int) else f"#{r}" for r, _ in prev}
+    for r, _ in nxt:
+        key = f"#{r}" if isinstance(r, int) and not isinstance(r, bool) else str(r).lower()
+        if key in prev_refs:
+            return False
+    return True
+
+
+def _run_coalesced_steps(steps: Sequence[_QueuedStep], ptx_buf: PtxBuffer, summary: PatchSummary) -> None:
+    idx = 0
+    total = len(steps)
+    while idx < total:
+        st = steps[idx]
+        if st.kind == "set_track_volumes":
+            vols: list[tuple[TrackRef, float]] = list(st.payload)
+            while idx + 1 < total and steps[idx + 1].kind == "set_track_volumes":
+                idx += 1
+                vols.extend(steps[idx].payload)
+            resolved = {_resolve_track_name(ptx_buf, ref): db for ref, db in vols}
+            _merge_track_summary(summary["volumes"], patch_track_volumes_on_buffer(ptx_buf, resolved))
+        elif st.kind == "set_track_states":
+            states: list[tuple[TrackRef, Any]] = list(st.payload)
+            while idx + 1 < total and steps[idx + 1].kind == "set_track_states" and _can_merge_states(states, steps[idx + 1].payload):
+                idx += 1
+                states.extend(steps[idx].payload)
+            resolved_st = {_resolve_track_name(ptx_buf, ref): patch for ref, patch in states}
+            for k, v in patch_track_states_on_buffer(ptx_buf, resolved_st).items():
+                summary["track_states"].setdefault(k, {}).update(v)
+        elif st.kind == "rename_tracks":
+            renames: list[tuple[TrackRef, str]] = list(st.payload)
+            while idx + 1 < total and steps[idx + 1].kind == "rename_tracks" and _can_merge_renames(renames, steps[idx + 1].payload):
+                idx += 1
+                renames.extend(steps[idx].payload)
+            resolved_rn = {_resolve_track_name(ptx_buf, ref): nm for ref, nm in renames}
+            summary["renamed_tracks"].update(patch_rename_tracks_on_buffer(ptx_buf, resolved_rn))
+        elif st.kind == "set_clip_gains":
+            gains, skip_empty = dict(st.payload[0]), bool(st.payload[1])
+            while idx + 1 < total and steps[idx + 1].kind == "set_clip_gains" and bool(steps[idx + 1].payload[1]) == skip_empty:
+                idx += 1
+                gains.update(steps[idx].payload[0])
+            _merge_track_summary(summary["clip_gains"], patch_clip_gains_on_buffer(ptx_buf, gains, skip_empty_tracks=skip_empty))
+        elif st.kind == "set_slot_a_trims":
+            trims, opts = dict(st.payload[0]), st.payload[1]
+            while idx + 1 < total and steps[idx + 1].kind == "set_slot_a_trims" and steps[idx + 1].payload[1] == opts:
+                idx += 1
+                trims.update(steps[idx].payload[0])
+            act, unb, auto_ins, pref, synth = opts
+            res = patch_slot_a_trim_gains_on_buffer(
+                ptx_buf, trims, activate_if_inactive=act, unbypass_if_bypassed=unb,
+                allow_auto_insert=auto_ins, preferred_plugin_id=pref, allow_donorless_synthesis=synth,
+            )
+            _merge_track_summary(summary["slot_a_trims"], res)
+        elif st.kind == "clear_track_inputs":
+            refs: list[TrackRef] = list(st.payload)
+            while idx + 1 < total and steps[idx + 1].kind == "clear_track_inputs":
+                idx += 1
+                refs.extend(steps[idx].payload)
+            names = [_resolve_track_name(ptx_buf, r) for r in refs]
+            _merge_track_summary(summary["cleared_inputs"], patch_clear_track_inputs_on_buffer(ptx_buf, names))
+        elif st.kind == "set_track_user_delay":
+            delays: dict[str, int] = dict(st.payload)
+            while idx + 1 < total and steps[idx + 1].kind == "set_track_user_delay":
+                idx += 1
+                delays.update(steps[idx].payload)
+            summary["user_delays"].update(patch_track_user_delay_on_buffer(ptx_buf, delays))
+        elif st.kind == "add_tracks":
+            added_batch: list[Any] = list(st.payload)
+            while idx + 1 < total and steps[idx + 1].kind == "add_tracks":
+                idx += 1
+                added_batch.extend(steps[idx].payload)
+            summary["added_tracks"].extend(patch_add_tracks_on_buffer(ptx_buf, added_batch))
+        else:
+            st.run(ptx_buf, summary)
+        idx += 1
 
 
 def _resolve_track_name(ptx_buf: PtxBuffer, ref: TrackRef) -> str:
@@ -151,6 +256,7 @@ def empty_patch_summary() -> PatchSummary:
         "sends": [],
         "user_delays": {},
         "folders": [],
+        "added_tracks": [],
         "removed_tracks": [],
         "timing": [],
         "automation": [],
@@ -175,8 +281,6 @@ def _merge_track_summary(dest: dict[str, Any], updates: Mapping[str, Any]) -> No
 class PtxPatchBuilder:
     """Queue multiple validated ``.ptx`` mutations and apply them in one decrypt/validate/encrypt pass."""
 
-    _buffer_cls: ClassVar[type[PtxBuffer]] = PtxBuffer
-
     def __init__(
         self,
         *,
@@ -190,7 +294,12 @@ class PtxPatchBuilder:
         self._raw_bytes = raw_bytes
         self._file_path = Path(file_path) if file_path is not None else None
         self._ptx_buffer = ptx_buffer
-        self._steps: list[_StepFn] = []
+        self._steps: list[_QueuedStep] = []
+        self._cached_catalog: AaxPluginCatalog | None = None
+        self._cached_preset_library: AaxPresetLibrary | None = None
+
+    def _enqueue(self, fn: _StepFn, *, kind: str = "other", payload: Any = None) -> None:
+        self._steps.append(_QueuedStep(run=fn, kind=kind, payload=payload))
 
     @classmethod
     def from_bytes(cls, raw_bytes: bytes) -> Self:
@@ -240,7 +349,7 @@ class PtxPatchBuilder:
             names = [_resolve_track_name(ptx_buf, r) for r in refs]
             _merge_track_summary(summary["cleared_inputs"], patch_clear_track_inputs_on_buffer(ptx_buf, names))
 
-        self._steps.append(_step)
+        self._enqueue(_step, kind="clear_track_inputs", payload=refs)
         return self
 
     def set_clip_gains(
@@ -256,7 +365,7 @@ class PtxPatchBuilder:
                 patch_clip_gains_on_buffer(ptx_buf, gains, skip_empty_tracks=skip_empty_tracks),
             )
 
-        self._steps.append(_step)
+        self._enqueue(_step, kind="set_clip_gains", payload=(gains, skip_empty_tracks))
         return self
 
     def set_slot_a_trim_gains(
@@ -272,6 +381,7 @@ class PtxPatchBuilder:
         trims = dict(track_trims_db)
         if not trims:
             return self
+        opts = (activate_if_inactive, unbypass_if_bypassed, allow_auto_insert, preferred_plugin_id, allow_donorless_synthesis)
 
         def _step(ptx_buf: PtxBuffer, summary: PatchSummary) -> None:
             res = patch_slot_a_trim_gains_on_buffer(
@@ -284,7 +394,7 @@ class PtxPatchBuilder:
             )
             _merge_track_summary(summary["slot_a_trims"], res)
 
-        self._steps.append(_step)
+        self._enqueue(_step, kind="set_slot_a_trims", payload=(trims, opts))
         return self
 
     def set_track_volumes(self, track_volumes_db: Mapping[_K, float]) -> Self:
@@ -297,7 +407,7 @@ class PtxPatchBuilder:
             resolved = {_resolve_track_name(ptx_buf, ref): db for ref, db in vols}
             _merge_track_summary(summary["volumes"], patch_track_volumes_on_buffer(ptx_buf, resolved))
 
-        self._steps.append(_step)
+        self._enqueue(_step, kind="set_track_volumes", payload=vols)
         return self
 
     def add_group(
@@ -327,7 +437,7 @@ class PtxPatchBuilder:
             )
             summary["groups"].append(info)
 
-        self._steps.append(_step)
+        self._enqueue(_step)
         return self
 
     def modify_group(
@@ -360,14 +470,14 @@ class PtxPatchBuilder:
                 kw["vca_track"] = vca_track
             summary["groups"].append(patch_modify_group_on_buffer(ptx_buf, name, **kw))
 
-        self._steps.append(_step)
+        self._enqueue(_step)
         return self
 
     def delete_group(self, name: str) -> Self:
         def _step(ptx_buf: PtxBuffer, summary: PatchSummary) -> None:
             summary["groups"].append(patch_delete_group_on_buffer(ptx_buf, name))
 
-        self._steps.append(_step)
+        self._enqueue(_step)
         return self
 
     def set_session_settings(
@@ -417,7 +527,7 @@ class PtxPatchBuilder:
             )
             summary["session_settings"].update(res)
 
-        self._steps.append(_step)
+        self._enqueue(_step)
         return self
 
     def set_track_states(
@@ -436,7 +546,7 @@ class PtxPatchBuilder:
             for k, v in patch_track_states_on_buffer(ptx_buf, resolved).items():
                 summary["track_states"].setdefault(k, {}).update(v)
 
-        self._steps.append(_step)
+        self._enqueue(_step, kind="set_track_states", payload=copied)
         return self
 
     def rename_tracks(self, renames: Mapping[_K, str]) -> Self:
@@ -449,7 +559,7 @@ class PtxPatchBuilder:
             resolved = {_resolve_track_name(ptx_buf, ref): new_name for ref, new_name in copied}
             summary["renamed_tracks"].update(patch_rename_tracks_on_buffer(ptx_buf, resolved))
 
-        self._steps.append(_step)
+        self._enqueue(_step, kind="rename_tracks", payload=copied)
         return self
 
     def rename_clips(self, renames: Mapping[str, str]) -> Self:
@@ -460,7 +570,7 @@ class PtxPatchBuilder:
         def _step(ptx_buf: PtxBuffer, summary: PatchSummary) -> None:
             summary["renamed_clips"].update(patch_rename_clips_on_buffer(ptx_buf, copied))
 
-        self._steps.append(_step)
+        self._enqueue(_step)
         return self
 
     def set_clip_attributes(
@@ -485,7 +595,7 @@ class PtxPatchBuilder:
             )
             summary["clip_attributes"].append(info)
 
-        self._steps.append(_step)
+        self._enqueue(_step)
         return self
 
     def add_fade(
@@ -506,7 +616,7 @@ class PtxPatchBuilder:
             )
             summary["fades"].append(info)
 
-        self._steps.append(_step)
+        self._enqueue(_step)
         return self
 
     def add_clip_fade_out(
@@ -527,7 +637,7 @@ class PtxPatchBuilder:
             info = patch_add_fade_on_buffer(ptx_buf, track_name, "out", fade_start, total_samples, shape=shape)
             summary["fades"].append(info)
 
-        self._steps.append(_step)
+        self._enqueue(_step)
         return self
 
     def set_clip_gain_at(self, track_name: str, clip_start_sample: int, gain_db: float | str) -> Self:
@@ -538,7 +648,7 @@ class PtxPatchBuilder:
                 patch_clip_gain_at_on_buffer(ptx_buf, track_name, clip_start_sample, gain_db),
             )
 
-        self._steps.append(_step)
+        self._enqueue(_step)
         return self
 
     def set_clip_gain_curve_at(
@@ -554,46 +664,13 @@ class PtxPatchBuilder:
         pts = list(points)
 
         def _step(ptx_buf: PtxBuffer, summary: PatchSummary) -> None:
-            if not pts and not merge:
-                raise PtxValidationError("Clip gain curve requires at least one breakpoint")
-            if merge:
-                trk = ptx_buf.session.track(track_name)
-                plcs = [c for c in trk.clips if not c.is_compound and c.start_sample == clip_start_sample]
-                if not plcs:
-                    raise PtxNotFoundError(f"No clip at sample {clip_start_sample} on track {track_name!r}")
-                existing_cvs = sorted({
-                    ptx_buf.session.clips[p.clip_index].clip_gain_curve_index
-                    for p in plcs
-                    if 0 <= p.clip_index < len(ptx_buf.session.clips)
-                    and ptx_buf.session.clips[p.clip_index].clip_gain_curve_index >= 0
-                })
-                if existing_cvs:
-                    for cv in existing_cvs:
-                        summary["automation"].append(
-                            patch_clip_gain_curve_on_buffer(ptx_buf, cv, pts, timebase=timebase, merge=True)
-                        )
-                    return
-                if not pts:
-                    return
-            first_db = float(pts[0][1])
-            res = patch_clip_gain_at_on_buffer(ptx_buf, track_name, clip_start_sample, first_db)
-            first_entry: dict[str, Any] = next(iter(res.values()), {})
-            curve_idxs: list[int] = list(first_entry.get("curve_indices", []))
-            if not curve_idxs:
-                # 0.0 dB on an unlinked clip skips allocation; force allocation via non-zero then overwrite.
-                res = patch_clip_gain_at_on_buffer(ptx_buf, track_name, clip_start_sample, 0.1)
-                first_entry = next(iter(res.values()), {})
-                curve_idxs = list(first_entry.get("curve_indices", []))
-            if not curve_idxs:
-                raise PtxCorruptFileError(
-                    f"Could not allocate clip gain curve at sample {clip_start_sample} on track {track_name!r}"
+            summary["automation"].extend(
+                patch_clip_gain_curve_at_on_buffer(
+                    ptx_buf, track_name, clip_start_sample, pts, timebase=timebase, merge=merge,
                 )
-            for cv in curve_idxs:
-                summary["automation"].append(
-                    patch_clip_gain_curve_on_buffer(ptx_buf, cv, pts, timebase=timebase, merge=False)
-                )
+            )
 
-        self._steps.append(_step)
+        self._enqueue(_step)
         return self
 
     def set_clip_sync_point_at(
@@ -608,7 +685,7 @@ class PtxPatchBuilder:
             for ci in sorted({p.clip_index for p in plcs}, reverse=True):
                 summary["clip_ops"].append(patch_set_sync_point_on_buffer(ptx_buf, ci, sync_offset_samples))
 
-        self._steps.append(_step)
+        self._enqueue(_step)
         return self
 
     def delete_marker_by_ref(self, number_or_name: int | str) -> Self:
@@ -624,7 +701,7 @@ class PtxPatchBuilder:
                 num = match.number
             summary["markers"].append(patch_delete_marker_on_buffer(ptx_buf, num))
 
-        self._steps.append(_step)
+        self._enqueue(_step)
         return self
 
     def set_track_pan(
@@ -656,7 +733,7 @@ class PtxPatchBuilder:
                     patch_track_automation_on_buffer(ptx_buf, trk.name, "pan_right", [PtxAutomationPoint(0, float(right))], timebase=tb)
                 )
 
-        self._steps.append(_step)
+        self._enqueue(_step)
         return self
 
     def add_fades(self, fades: Sequence[OfflineFadeRequest]) -> Self:
@@ -668,7 +745,7 @@ class PtxPatchBuilder:
         def _step(ptx_buf: PtxBuffer, summary: PatchSummary) -> None:
             summary["fades"].extend(patch_add_fades_on_buffer(ptx_buf, batch))
 
-        self._steps.append(_step)
+        self._enqueue(_step)
         return self
 
     def add_marker(
@@ -704,21 +781,21 @@ class PtxPatchBuilder:
             )
             summary["markers"].append(info)
 
-        self._steps.append(_step)
+        self._enqueue(_step)
         return self
 
     def delete_marker(self, number: int) -> Self:
         def _step(ptx_buf: PtxBuffer, summary: PatchSummary) -> None:
             summary["markers"].append(patch_delete_marker_on_buffer(ptx_buf, number))
 
-        self._steps.append(_step)
+        self._enqueue(_step)
         return self
 
     def deselect_all_tracks(self) -> Self:
         def _step(ptx_buf: PtxBuffer, summary: PatchSummary) -> None:
             summary["deselected_tracks"] = int(summary.get("deselected_tracks", 0)) + patch_deselect_all_tracks_on_buffer(ptx_buf)
 
-        self._steps.append(_step)
+        self._enqueue(_step)
         return self
 
     def set_window_view(
@@ -737,7 +814,7 @@ class PtxPatchBuilder:
             )
             summary["session_settings"].update(res)
 
-        self._steps.append(_step)
+        self._enqueue(_step)
         return self
 
     def add_buses(self, buses: Sequence[PtxBusRequest]) -> Self:
@@ -748,14 +825,14 @@ class PtxPatchBuilder:
         def _step(ptx_buf: PtxBuffer, summary: PatchSummary) -> None:
             summary["buses"].append(patch_add_buses_on_buffer(ptx_buf, items))
 
-        self._steps.append(_step)
+        self._enqueue(_step)
         return self
 
     def rename_bus(self, old_name: str, new_name: str) -> Self:
         def _step(ptx_buf: PtxBuffer, summary: PatchSummary) -> None:
             summary["buses"].append(patch_rename_bus_on_buffer(ptx_buf, old_name, new_name))
 
-        self._steps.append(_step)
+        self._enqueue(_step)
         return self
 
     def set_track_user_delay(self, track_delays_samples: Mapping[str, int]) -> Self:
@@ -766,7 +843,7 @@ class PtxPatchBuilder:
         def _step(ptx_buf: PtxBuffer, summary: PatchSummary) -> None:
             summary["user_delays"].update(patch_track_user_delay_on_buffer(ptx_buf, delays))
 
-        self._steps.append(_step)
+        self._enqueue(_step, kind="set_track_user_delay", payload=delays)
         return self
 
     def set_track_io(
@@ -794,7 +871,7 @@ class PtxPatchBuilder:
                 kw["additional_outputs"] = extra
             summary["routing"].append(patch_track_io_on_buffer(ptx_buf, track_ref, **kw))
 
-        self._steps.append(_step)
+        self._enqueue(_step)
         return self
 
     def set_send(
@@ -810,7 +887,7 @@ class PtxPatchBuilder:
                 patch_track_sends_on_buffer(ptx_buf, track_ref, slot, spec, overwrite_automation=overwrite_automation)
             )
 
-        self._steps.append(_step)
+        self._enqueue(_step)
         return self
 
     def clear_send(self, track_ref: TrackRef, slot: SlotSpec) -> Self:
@@ -820,7 +897,7 @@ class PtxPatchBuilder:
         def _step(ptx_buf: PtxBuffer, summary: PatchSummary) -> None:
             summary["folders"].append(patch_set_track_folder_on_buffer(ptx_buf, track_ref, folder_name))
 
-        self._steps.append(_step)
+        self._enqueue(_step)
         return self
 
     def move_track(
@@ -839,7 +916,7 @@ class PtxPatchBuilder:
                 )
             )
 
-        self._steps.append(_step)
+        self._enqueue(_step)
         return self
 
     def reorder_tracks(self, ordered_track_refs: Sequence[TrackRef]) -> Self:
@@ -848,7 +925,7 @@ class PtxPatchBuilder:
         def _step(ptx_buf: PtxBuffer, summary: PatchSummary) -> None:
             summary["folders"].append({"reordered": patch_reorder_tracks_on_buffer(ptx_buf, refs)})
 
-        self._steps.append(_step)
+        self._enqueue(_step)
         return self
 
     def remove_tracks(
@@ -863,7 +940,7 @@ class PtxPatchBuilder:
                 patch_remove_tracks_on_buffer(ptx_buf, refs, cascade_folder_children=cascade_folder_children)
             )
 
-        self._steps.append(_step)
+        self._enqueue(_step)
         return self
 
     def set_tempo_map(
@@ -874,7 +951,7 @@ class PtxPatchBuilder:
         def _step(ptx_buf: PtxBuffer, summary: PatchSummary) -> None:
             summary["timing"].append(patch_tempo_map_on_buffer(ptx_buf, evs, conductor_enabled=conductor_enabled))
 
-        self._steps.append(_step)
+        self._enqueue(_step)
         return self
 
     def set_meter_map(self, events: Sequence[PtxMeterEvent]) -> Self:
@@ -883,7 +960,7 @@ class PtxPatchBuilder:
         def _step(ptx_buf: PtxBuffer, summary: PatchSummary) -> None:
             summary["timing"].append(patch_meter_map_on_buffer(ptx_buf, evs))
 
-        self._steps.append(_step)
+        self._enqueue(_step)
         return self
 
     def set_key_signatures(
@@ -895,7 +972,7 @@ class PtxPatchBuilder:
         def _step(ptx_buf: PtxBuffer, summary: PatchSummary) -> None:
             summary["timing"].append(patch_key_signatures_on_buffer(ptx_buf, evs))
 
-        self._steps.append(_step)
+        self._enqueue(_step)
         return self
 
     def set_timeline_transport(
@@ -913,7 +990,7 @@ class PtxPatchBuilder:
                 )
             )
 
-        self._steps.append(_step)
+        self._enqueue(_step)
         return self
 
     def set_track_automation(
@@ -932,7 +1009,7 @@ class PtxPatchBuilder:
                 patch_track_automation_on_buffer(ptx_buf, track_ref, parameter, pts, timebase=timebase, merge=merge)
             )
 
-        self._steps.append(_step)
+        self._enqueue(_step)
         return self
 
     def add_automation_point(
@@ -949,7 +1026,7 @@ class PtxPatchBuilder:
                 patch_add_automation_point_on_buffer(ptx_buf, track_ref, parameter, position, value, timebase=timebase)
             )
 
-        self._steps.append(_step)
+        self._enqueue(_step)
         return self
 
     def set_send_automation(
@@ -969,7 +1046,7 @@ class PtxPatchBuilder:
                 patch_send_automation_on_buffer(ptx_buf, track_ref, slot, parameter, pts, timebase=timebase, merge=merge)
             )
 
-        self._steps.append(_step)
+        self._enqueue(_step)
         return self
 
     def set_clip_gain_curve(
@@ -987,7 +1064,7 @@ class PtxPatchBuilder:
                 patch_clip_gain_curve_on_buffer(ptx_buf, curve_index, pts, timebase=timebase, merge=merge)
             )
 
-        self._steps.append(_step)
+        self._enqueue(_step)
         return self
 
     def set_plugin_automation(
@@ -1015,56 +1092,56 @@ class PtxPatchBuilder:
                 )
             )
 
-        self._steps.append(_step)
+        self._enqueue(_step)
         return self
 
     def add_midi_clip(self, req: PtxMidiClipRequest) -> Self:
         def _step(ptx_buf: PtxBuffer, summary: PatchSummary) -> None:
             summary["midi"].append(patch_add_midi_clip_on_buffer(ptx_buf, req))
 
-        self._steps.append(_step)
+        self._enqueue(_step)
         return self
 
     def empty_midi_track(self, track_ref: TrackRef) -> Self:
         def _step(ptx_buf: PtxBuffer, summary: PatchSummary) -> None:
             summary["midi"].append(patch_empty_midi_track_on_buffer(ptx_buf, track_ref))
 
-        self._steps.append(_step)
+        self._enqueue(_step)
         return self
 
     def set_clip_loop(self, track_ref: TrackRef, start_sample: int, loop: PtxClipLoop | None) -> Self:
         def _step(ptx_buf: PtxBuffer, summary: PatchSummary) -> None:
             summary["clip_ops"].append(patch_clip_loop_on_buffer(ptx_buf, track_ref, start_sample, loop))
 
-        self._steps.append(_step)
+        self._enqueue(_step)
         return self
 
     def set_sync_point(self, clip_index: int, sync_offset_samples: int) -> Self:
         def _step(ptx_buf: PtxBuffer, summary: PatchSummary) -> None:
             summary["clip_ops"].append(patch_set_sync_point_on_buffer(ptx_buf, clip_index, sync_offset_samples))
 
-        self._steps.append(_step)
+        self._enqueue(_step)
         return self
 
     def move_clip(self, track_ref: TrackRef, from_sample: int, to_sample: int) -> Self:
         def _step(ptx_buf: PtxBuffer, summary: PatchSummary) -> None:
             summary["clip_ops"].append(patch_move_clip_on_buffer(ptx_buf, track_ref, from_sample, to_sample))
 
-        self._steps.append(_step)
+        self._enqueue(_step)
         return self
 
     def delete_clip(self, track_ref: TrackRef, start_sample: int) -> Self:
         def _step(ptx_buf: PtxBuffer, summary: PatchSummary) -> None:
             summary["clip_ops"].append(patch_delete_clip_on_buffer(ptx_buf, track_ref, start_sample))
 
-        self._steps.append(_step)
+        self._enqueue(_step)
         return self
 
     def place_clip(self, track_ref: TrackRef, from_sample: int, to_sample: int) -> Self:
         def _step(ptx_buf: PtxBuffer, summary: PatchSummary) -> None:
             summary["clip_ops"].append(patch_place_clip_on_buffer(ptx_buf, track_ref, from_sample, to_sample))
 
-        self._steps.append(_step)
+        self._enqueue(_step)
         return self
 
     def trim_clip(
@@ -1075,14 +1152,14 @@ class PtxPatchBuilder:
                 patch_trim_clip_on_buffer(ptx_buf, track_ref, start_sample, new_start_sample, new_end_sample)
             )
 
-        self._steps.append(_step)
+        self._enqueue(_step)
         return self
 
     def split_clip(self, track_ref: TrackRef, start_sample: int, split_at_sample: int) -> Self:
         def _step(ptx_buf: PtxBuffer, summary: PatchSummary) -> None:
             summary["clip_ops"].append(patch_split_clip_on_buffer(ptx_buf, track_ref, start_sample, split_at_sample))
 
-        self._steps.append(_step)
+        self._enqueue(_step)
         return self
 
     def split_with_crossfade(
@@ -1103,7 +1180,7 @@ class PtxPatchBuilder:
                 )
             )
 
-        self._steps.append(_step)
+        self._enqueue(_step)
         return self
 
     def create_subclip(
@@ -1123,7 +1200,7 @@ class PtxPatchBuilder:
                 )
             )
 
-        self._steps.append(_step)
+        self._enqueue(_step)
         return self
 
     def keep_clip_regions(
@@ -1144,7 +1221,7 @@ class PtxPatchBuilder:
                 )
             )
 
-        self._steps.append(_step)
+        self._enqueue(_step)
         return self
 
     def create_empty_clip_group(
@@ -1155,21 +1232,21 @@ class PtxPatchBuilder:
                 patch_create_empty_clip_group_on_buffer(ptx_buf, track_ref, start_sample, end_sample, group_name)
             )
 
-        self._steps.append(_step)
+        self._enqueue(_step)
         return self
 
     def add_playlist(self, track_ref: TrackRef, playlist_name: str) -> Self:
         def _step(ptx_buf: PtxBuffer, summary: PatchSummary) -> None:
             summary["clip_ops"].append(patch_add_playlist_on_buffer(ptx_buf, track_ref, playlist_name))
 
-        self._steps.append(_step)
+        self._enqueue(_step)
         return self
 
     def fix_anonymous_playlists(self) -> Self:
         def _step(ptx_buf: PtxBuffer, summary: PatchSummary) -> None:
             summary["clip_ops"].append(patch_fix_anonymous_playlists_on_buffer(ptx_buf))
 
-        self._steps.append(_step)
+        self._enqueue(_step)
         return self
 
     def create_clip_group(
@@ -1180,14 +1257,14 @@ class PtxPatchBuilder:
                 patch_create_clip_group_on_buffer(ptx_buf, track_ref, start_sample, end_sample, group_name)
             )
 
-        self._steps.append(_step)
+        self._enqueue(_step)
         return self
 
     def dissolve_clip_group(self, track_ref: TrackRef, group_name_or_start: str | int) -> Self:
         def _step(ptx_buf: PtxBuffer, summary: PatchSummary) -> None:
             summary["clip_ops"].append(patch_dissolve_clip_group_on_buffer(ptx_buf, track_ref, group_name_or_start))
 
-        self._steps.append(_step)
+        self._enqueue(_step)
         return self
 
     def add_insert(
@@ -1198,18 +1275,33 @@ class PtxPatchBuilder:
         preset_library: AaxPresetLibrary | None = None,
     ) -> Self:
         def _step(ptx_buf: PtxBuffer, summary: PatchSummary) -> None:
+            eff_cat = catalog
+            if eff_cat is None and isinstance(req.plugin, str) and lookup_stock_plugin(req.plugin) is None:
+                if self._cached_catalog is None:
+                    self._cached_catalog = AaxPluginCatalog.discover()
+                eff_cat = self._cached_catalog
+            eff_lib = preset_library
+            if (
+                eff_lib is None
+                and req.preset is not None
+                and not isinstance(req.preset, (TfxPreset, Path))
+                and not (isinstance(req.preset, str) and req.preset.lower().endswith(".tfx"))
+            ):
+                if self._cached_preset_library is None:
+                    self._cached_preset_library = AaxPresetLibrary.discover(catalog=eff_cat)
+                eff_lib = self._cached_preset_library
             summary["inserts"].append(
-                patch_add_insert_on_buffer(ptx_buf, req, catalog=catalog, preset_library=preset_library)
+                patch_add_insert_on_buffer(ptx_buf, req, catalog=eff_cat, preset_library=eff_lib)
             )
 
-        self._steps.append(_step)
+        self._enqueue(_step)
         return self
 
     def remove_insert(self, track_ref: TrackRef, slot: SlotSpec) -> Self:
         def _step(ptx_buf: PtxBuffer, summary: PatchSummary) -> None:
             summary["inserts"].append(patch_remove_insert_on_buffer(ptx_buf, track_ref, slot))
 
-        self._steps.append(_step)
+        self._enqueue(_step)
         return self
 
     def set_insert_state(
@@ -1225,7 +1317,7 @@ class PtxPatchBuilder:
                 patch_insert_state_on_buffer(ptx_buf, track_ref, slot, is_bypassed=is_bypassed, is_active=is_active)
             )
 
-        self._steps.append(_step)
+        self._enqueue(_step)
         return self
 
     def clone_insert(
@@ -1254,7 +1346,7 @@ class PtxPatchBuilder:
                 )
             )
 
-        self._steps.append(_step)
+        self._enqueue(_step)
         return self
 
     def set_insert_sidechain(
@@ -1270,7 +1362,7 @@ class PtxPatchBuilder:
                 patch_insert_sidechain_on_buffer(ptx_buf, track_ref, slot, sidechain_bus)
             )
 
-        self._steps.append(_step)
+        self._enqueue(_step)
         return self
 
     def set_insert_params(
@@ -1281,7 +1373,7 @@ class PtxPatchBuilder:
         def _step(ptx_buf: PtxBuffer, summary: PatchSummary) -> None:
             summary["inserts"].append(patch_set_insert_params_on_buffer(ptx_buf, track_ref, slot, copied))
 
-        self._steps.append(_step)
+        self._enqueue(_step)
         return self
 
     def import_audio(
@@ -1309,7 +1401,7 @@ class PtxPatchBuilder:
                 )
             )
 
-        self._steps.append(_step)
+        self._enqueue(_step)
         return self
 
     def relink_clip(
@@ -1338,7 +1430,34 @@ class PtxPatchBuilder:
                 )
             )
 
-        self._steps.append(_step)
+        self._enqueue(_step)
+        return self
+
+    def add_tracks(
+        self,
+        tracks: Sequence[OfflineAudioTrackRequest | OfflineNonAudioTrackRequest | Mapping[str, Any]],
+        *,
+        at_index: int | None = None,
+        before: TrackRef | None = None,
+        after: TrackRef | None = None,
+        folder: TrackRef | None = None,
+        folder_position: Literal["start", "end"] = "end",
+    ) -> Self:
+        """Add one or more tracks (any of the 8 Pro Tools track types) cleanly to the session."""
+        items = list(tracks)
+        if not items:
+            return self
+
+        def _step(ptx_buf: PtxBuffer, summary: PatchSummary) -> None:
+            summary["added_tracks"].extend(
+                patch_add_tracks_on_buffer(
+                    ptx_buf, items, at_index=at_index, before=before, after=after,
+                    folder=folder, folder_position=folder_position,
+                )
+            )
+
+        can_coalesce = at_index is None and before is None and after is None and folder is None and folder_position == "end"
+        self._enqueue(_step, kind="add_tracks" if can_coalesce else "other", payload=items if can_coalesce else None)
         return self
 
     def _execute_on_buffer(
@@ -1352,14 +1471,24 @@ class PtxPatchBuilder:
         summary = empty_patch_summary()
         if not self._steps:
             return ptx_buf, summary
-        for step in self._steps:
-            step(ptx_buf, summary)
-        if validate:
-            validate_decrypted_ptx_pair(
-                orig_dec, ptx_buf.xor_delta, bytes(ptx_buf.data), ptx_buf.xor_delta,
-                allow_track_count_change=bool(summary["removed_tracks"]),
-                orig_session=orig_session,
-            )
+        try:
+            with ptx_buf.batch():
+                _run_coalesced_steps(self._steps, ptx_buf, summary)
+            if validate:
+                validate_decrypted_ptx_pair(
+                    orig_dec, ptx_buf.xor_delta, bytes(ptx_buf.data), ptx_buf.xor_delta,
+                    allow_track_count_change=bool(summary["removed_tracks"] or summary["added_tracks"]),
+                    orig_session=orig_session,
+                )
+        except BaseException:
+            ptx_buf.replace_data(bytearray(orig_dec))
+            for item in summary.get("clip_ops", ()):
+                if isinstance(item, dict) and item.get("new_audio_path"):
+                    try:
+                        Path(str(item["new_audio_path"])).unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            raise
         return ptx_buf, summary
 
     def build_buffer(self, *, validate: bool = True) -> tuple[PtxBuffer, PatchSummary]:
@@ -1367,24 +1496,17 @@ class PtxPatchBuilder:
         orig_session = None
         if self._ptx_buffer is not None:
             orig_session = self._ptx_buffer._session
-            buf_cls = type(self._ptx_buffer) if isinstance(self._ptx_buffer, self._buffer_cls) else self._buffer_cls
-            upgraded = buf_cls is not type(self._ptx_buffer)
-            init_sess = (
-                orig_session
-                if (not upgraded or isinstance(orig_session, buf_cls._default_session_cls))
-                else None
-            )
-            ptx_buf = buf_cls(
+            ptx_buf = PtxBuffer(
                 bytearray(self._ptx_buffer.data),
                 self._ptx_buffer.xor_delta,
                 self._ptx_buffer.k0,
-                session=init_sess,
-                session_cls=buf_cls._default_session_cls if upgraded else self._ptx_buffer._session_cls,
+                session=orig_session,
+                session_cls=self._ptx_buffer._session_cls,
             )
         elif self._raw_bytes is not None:
-            ptx_buf = self._buffer_cls.from_encrypted(self._raw_bytes)
+            ptx_buf = PtxBuffer.from_encrypted(self._raw_bytes)
         elif self._file_path is not None:
-            ptx_buf = self._buffer_cls.from_encrypted(read_file_bounded(self._file_path, label=".ptx file"))
+            ptx_buf = PtxBuffer.from_encrypted(read_file_bounded(self._file_path, label=".ptx file"))
         else:
             raise PtxValidationError("PtxPatchBuilder has no source")
         return self._execute_on_buffer(ptx_buf, validate=validate, orig_session=orig_session)
@@ -1394,27 +1516,20 @@ class PtxPatchBuilder:
         orig_session = None
         if self._raw_bytes is not None:
             source = self._raw_bytes
-            ptx_buf = self._buffer_cls.from_encrypted(source) if self._steps else None
+            ptx_buf = PtxBuffer.from_encrypted(source) if self._steps else None
         elif self._file_path is not None:
             source = read_file_bounded(self._file_path, label=".ptx file")
-            ptx_buf = self._buffer_cls.from_encrypted(source) if self._steps else None
+            ptx_buf = PtxBuffer.from_encrypted(source) if self._steps else None
         elif self._ptx_buffer is not None:
             source = self._ptx_buffer.to_encrypted()
             orig_session = self._ptx_buffer._session
-            buf_cls = type(self._ptx_buffer) if isinstance(self._ptx_buffer, self._buffer_cls) else self._buffer_cls
-            upgraded = buf_cls is not type(self._ptx_buffer)
-            init_sess = (
-                orig_session
-                if (not upgraded or isinstance(orig_session, buf_cls._default_session_cls))
-                else None
-            )
             ptx_buf = (
-                buf_cls(
+                PtxBuffer(
                     bytearray(self._ptx_buffer.data),
                     self._ptx_buffer.xor_delta,
                     self._ptx_buffer.k0,
-                    session=init_sess,
-                    session_cls=buf_cls._default_session_cls if upgraded else self._ptx_buffer._session_cls,
+                    session=orig_session,
+                    session_cls=self._ptx_buffer._session_cls,
                 )
                 if self._steps
                 else None

@@ -2,18 +2,27 @@
 
 from __future__ import annotations
 
-from ._document import (
-    MixerStripSpan,
-    PtxBuffer,
-    assemble_top_chunks,
-    iter_mixer_strips,
-    patch_static_0x260a_curve,
+from ._core.aax_catalog import (
+    default_aax_cache_dirs,
+    default_aax_plugin_dirs,
 )
-from .codec import (
+from ._core.audio_media import scan_riff_chunks
+from ._core.codec import (
+    decode_ticks_relative,
+    decode_ticks_signed,
+    decrypt_pt_legacy,
+    decrypt_ptx,
+    encrypt_ptx,
     find_subchunk_spans,
     find_subchunks,
     find_zchunk_offset,
+    format_ptsl_uuid,
+    format_rfc_uuid,
+    group_id_to_label,
+    iter_top_chunk_headers,
     iter_top_chunks,
+    lookup_pt_color_rgb,
+    normalize_ptx_uuid16,
     parse_chunk_tree,
     parse_control_curve,
     read_lp_str,
@@ -21,9 +30,47 @@ from .codec import (
     resize_zchunk_ancestors,
     shift_index_0002,
     splice_top_chunk,
+    validate_index_0002,
     walk_sequential_zchunks,
 )
-from .writer_blueprints import (
+from ._core.io import atomic_write_bytes
+from ._core.models import (
+    AudioFileWriteSpec,
+    PtxChunk,
+    PtxTimeConverter,
+    closest_pt_color_index,
+    format_pull_rate,
+)
+from ._core.plugin_controls import (
+    FfbsStatePayload,
+    InsertStateContainers,
+    SubchunkSummary,
+    decode_ffbs_payload,
+    decode_insert_parameters,
+    decode_plugin_automation_value,
+    decode_vc2_xml,
+    decode_zip_json,
+    extract_insert_state_containers,
+    parse_vc2_xml_params,
+)
+from ._core.stock_plugins import (
+    plugin_lane_meta,
+    trim_db_to_norm,
+)
+from ._core.tfx_presets import default_tfx_preset_dirs
+from ._parsing.plugin_decoders import PluginDecoderFn
+from ._patching.document import (
+    MixerStripSpan,
+    PtxBuffer,
+    assemble_top_chunks,
+    iter_mixer_strips,
+    patch_static_0x260a_curve,
+)
+from ._patching.session import (
+    patch_session_audio_format_1028,
+    patch_session_timecode_204d,
+)
+from ._writing.blueprints import (
     TRACK_FORMAT_CODES,
     TRACK_TYPE_TO_251A,
     OutputBusSpec,
@@ -46,12 +93,10 @@ from .writer_blueprints import (
     build_whole_file_clip_2629,
     resolve_track_format_codes,
 )
-from .writer_chunks import (
+from ._writing.chunks import (
     PtxDirTreeEntry,
     parse_pull_rate_codes,
-    patch_session_audio_format_1028,
     patch_session_audio_format_1028_decrypted,
-    patch_session_timecode_204d,
     patch_session_timecode_204d_decrypted,
     patch_session_ui_state_decrypted,
     serialize_audio_desc_1001,
@@ -63,8 +108,12 @@ from .writer_chunks import (
     serialize_placement_104f,
     serialize_playlist_1014,
 )
-from .writer_index import apply_rebuilt_index_0002, rebuild_index_0002
-from .writer_media_mutations import (
+from ._writing.index import (
+    apply_rebuilt_index_0002,
+    build_index_0002_from_scratch,
+    rebuild_index_0002,
+)
+from ._writing.media_mutations import (
     ClipWriteSpec,
     MediaSurvivalPlan,
     MidiSurvivalPlan,
@@ -76,7 +125,7 @@ from .writer_media_mutations import (
     plan_existing_media_survival,
     plan_existing_midi_survival,
 )
-from .writer_primitives import (
+from ._writing.primitives import (
     PtxIndex0002,
     PtxIndexEntry,
     PtxIndexOccurrence,
@@ -85,6 +134,7 @@ from .writer_primitives import (
     encode_control_curve,
     encode_lp_str,
     encode_packed_uint,
+    generate_ptx_uuid,
     parse_index_0002,
     replace_index_0002_chunk,
     serialize_clip_gain_2637,
@@ -92,9 +142,10 @@ from .writer_primitives import (
     serialize_index_0002,
     shift_parsed_index_0002,
 )
-from .writer_track_mutations import (
+from ._writing.track_mutations import (
     MidiStripPlaylists,
     NewAudioTrackSpec,
+    NewTrackSpec,
     TrackSlotOp,
     extract_261c_active_playlist_index,
     extract_261c_playlist_indices,
@@ -110,29 +161,39 @@ from .writer_track_mutations import (
 )
 
 __all__ = [
+    "AudioFileWriteSpec",
     "ClipWriteSpec",
+    "FfbsStatePayload",
+    "InsertStateContainers",
     "MediaSurvivalPlan",
     "MidiStripPlaylists",
     "MidiSurvivalPlan",
     "MixerStripSpan",
     "NewAudioTrackSpec",
+    "NewTrackSpec",
     "OutputBusSpec",
+    "PluginDecoderFn",
     "PtxBuffer",
+    "PtxChunk",
     "PtxDirTreeEntry",
     "PtxIndex0002",
     "PtxIndexEntry",
     "PtxIndexOccurrence",
     "PtxIndexPathStep",
+    "PtxTimeConverter",
+    "SubchunkSummary",
     "TRACK_FORMAT_CODES",
     "TRACK_TYPE_TO_251A",
     "TrackSlotOp",
     "apply_rebuilt_index_0002",
     "assemble_top_chunks",
+    "atomic_write_bytes",
     "build_audio_file_entry_1003",
     "build_audio_mixer_strip_261c",
     "build_audio_ui_entry_2589",
     "build_aux_or_rf_mixer_strip_261e",
     "build_basic_folder_mixer_strip_263b",
+    "build_index_0002_from_scratch",
     "build_instrument_mixer_strip_2621",
     "build_master_mixer_strip_261d",
     "build_midi_mixer_strip_2620",
@@ -146,16 +207,38 @@ __all__ = [
     "build_volume_entry_0f3c",
     "build_whole_file_clip_2629",
     "build_zchunk",
+    "closest_pt_color_index",
+    "decode_ffbs_payload",
+    "decode_insert_parameters",
+    "decode_plugin_automation_value",
+    "decode_ticks_relative",
+    "decode_ticks_signed",
+    "decode_vc2_xml",
+    "decode_zip_json",
+    "decrypt_pt_legacy",
+    "decrypt_ptx",
+    "default_aax_cache_dirs",
+    "default_aax_plugin_dirs",
+    "default_tfx_preset_dirs",
     "encode_control_curve",
     "encode_lp_str",
     "encode_packed_uint",
+    "encrypt_ptx",
     "extract_261c_active_playlist_index",
     "extract_261c_playlist_indices",
+    "extract_insert_state_containers",
     "find_subchunk_spans",
     "find_subchunks",
     "find_zchunk_offset",
+    "format_ptsl_uuid",
+    "format_pull_rate",
+    "format_rfc_uuid",
+    "generate_ptx_uuid",
+    "group_id_to_label",
     "iter_mixer_strips",
+    "iter_top_chunk_headers",
     "iter_top_chunks",
+    "lookup_pt_color_rgb",
     "mutate_0f3d_volumes",
     "mutate_1004_audio_files",
     "mutate_1015_and_1054_media",
@@ -168,12 +251,14 @@ __all__ = [
     "mutate_2587_ui_state",
     "mutate_2624_mixer",
     "mutate_262a_clips",
+    "normalize_ptx_uuid16",
     "parse_2519_sections",
     "parse_chunk_tree",
     "parse_control_curve",
     "parse_index_0002",
     "parse_midi_strip_playlists",
     "parse_pull_rate_codes",
+    "parse_vc2_xml_params",
     "patch_session_audio_format_1028",
     "patch_session_audio_format_1028_decrypted",
     "patch_session_timecode_204d",
@@ -182,12 +267,14 @@ __all__ = [
     "patch_static_0x260a_curve",
     "plan_existing_media_survival",
     "plan_existing_midi_survival",
+    "plugin_lane_meta",
     "read_lp_str",
     "read_zchunk_at",
     "rebuild_index_0002",
     "replace_index_0002_chunk",
     "resize_zchunk_ancestors",
     "resolve_track_format_codes",
+    "scan_riff_chunks",
     "serialize_audio_desc_1001",
     "serialize_clip_core_2628_dims",
     "serialize_clip_gain_2637",
@@ -202,5 +289,7 @@ __all__ = [
     "shift_index_0002",
     "shift_parsed_index_0002",
     "splice_top_chunk",
+    "trim_db_to_norm",
+    "validate_index_0002",
     "walk_sequential_zchunks",
 ]

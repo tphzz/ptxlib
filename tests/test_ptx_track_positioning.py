@@ -15,11 +15,9 @@ from ptxlib import (
     PtxSessionBuilder,
     PtxValidationError,
     build_offline_ptx_bytes,
-    patch_add_marker,
-    patch_move_track,
-    patch_reorder_tracks,
     verify_directory_0002,
 )
+from ptxlib.patches import patch_add_marker, patch_move_track, patch_reorder_tracks
 from ptxlib.cli import main as cli_main
 
 
@@ -256,10 +254,10 @@ def test_cli_recipe_positioning_reordering_and_color_consistency(tmp_path: Path,
 
 
 def test_move_track_synthesizes_210c_when_absent_and_empties_folder_cleanly() -> None:
-    from ptxlib._document import PtxBuffer
-    from ptxlib.codec import iter_top_chunks
-    from ptxlib.writer_index import build_index_0002_from_scratch
-    from ptxlib.writer_primitives import replace_index_0002_chunk
+    from ptxlib._patching.document import PtxBuffer
+    from ptxlib._core.codec import iter_top_chunks
+    from ptxlib._writing.index import build_index_0002_from_scratch
+    from ptxlib._writing.primitives import replace_index_0002_chunk
 
     b = PtxSessionBuilder(sample_rate=48000, bit_depth=24, tempo=120.0)
     b.add_folder("DRUMS", routing=True, format="Stereo", color=32)

@@ -7,7 +7,6 @@ import struct
 import pytest
 
 from ptxlib import (
-    AudioFileWriteSpec,
     OfflineAudioTrackRequest,
     OfflineClipSpec,
     OfflineMarkerRequest,
@@ -26,10 +25,16 @@ from ptxlib import (
     PtxUnsupportedTemplateError,
     PtxValidationError,
     build_offline_ptx_bytes,
+)
+from ptxlib.lowlevel import (
+    AudioFileWriteSpec,
     closest_pt_color_index,
     decrypt_ptx,
     encrypt_ptx,
     generate_ptx_uuid,
+    validate_index_0002,
+)
+from ptxlib.patches import (
     patch_add_group,
     patch_add_marker,
     patch_clip_attributes,
@@ -38,9 +43,8 @@ from ptxlib import (
     patch_session_settings,
     patch_track_states,
     patch_track_volumes,
-    validate_index_0002,
 )
-from ptxlib._document import PtxBuffer, validate_decrypted_ptx_pair
+from ptxlib._patching.document import PtxBuffer, validate_decrypted_ptx_pair
 from ptxlib.lowlevel import (
     build_instrument_mixer_strip_2621,
     build_midi_track_1057,
@@ -54,7 +58,7 @@ from ptxlib.lowlevel import (
     resolve_track_format_codes,
     serialize_lane_1052,
 )
-from ptxlib.writer_track_mutations import TrackSlotOp
+from ptxlib._writing.track_mutations import TrackSlotOp
 from test_ptx_core import _build_synthetic_ptx
 from test_ptx_extended_capabilities import _build_blank_modern_ptx
 from test_ptx_ui_midi_surround_clips import _add_ui_chunks_to_ptx
@@ -190,7 +194,7 @@ def test_bug3_clip_attributes_unwrapped_v3_locks_and_disambiguation() -> None:
         attrs=PtxClipAttributesPatch(is_muted=True, is_time_locked=True, is_edit_locked=True, clip_index=0),
     )
     assert summary["lanes_patched"] == 1
-    from ptxlib.parser_timeline import parse_timeline_lanes_1054
+    from ptxlib._parsing.parser_timeline import parse_timeline_lanes_1054
 
     s_out = PtxSession.from_bytes(patched)
     pls = parse_timeline_lanes_1054(
@@ -286,9 +290,9 @@ def test_bug7_virgin_marker_synthesis_and_warning_diff_validation(monkeypatch: p
 
     # validate_decrypted_ptx_pair fails if new_sess emits a warning absent from orig_sess
     orig_dec, orig_delta = decrypt_ptx(raw)
-    from ptxlib import _document as doc_mod
+    from ptxlib._patching import document as doc_mod
 
-    real_cls = doc_mod.PtxSession
+    real_cls = doc_mod._DEFAULT_SESSION_CLS
     calls = {"n": 0}
 
     class _WarnOnSecond(real_cls):
@@ -298,7 +302,7 @@ def test_bug7_virgin_marker_synthesis_and_warning_diff_validation(monkeypatch: p
             if calls["n"] >= 2:
                 self.warnings.append("Injected corrupt chunk warning")
 
-    monkeypatch.setattr(doc_mod, "PtxSession", _WarnOnSecond)
+    monkeypatch.setattr(doc_mod, "_DEFAULT_SESSION_CLS", _WarnOnSecond)
     with pytest.raises(PtxCorruptFileError, match="Injected corrupt chunk warning"):
         validate_decrypted_ptx_pair(orig_dec, orig_delta, orig_dec, orig_delta)
 
@@ -384,11 +388,7 @@ def test_wave2_and_wave3_typed_apis_folder_nesting_and_guards() -> None:
 def test_smarttool_template_path_midi_2620_and_ptx_error_normalization() -> None:
     """Verify SmartTool UI patching, template_path alias, 0x2620 pl_cnt>=2, virgin delete_marker, and PtxError."""
     from pathlib import Path
-    from ptxlib import (
-        patch_add_fade,
-        patch_delete_marker,
-        patch_slot_a_trim_gains,
-    )
+    from ptxlib.patches import patch_add_fade, patch_delete_marker, patch_slot_a_trim_gains
     from ptxlib.lowlevel import build_midi_mixer_strip_2620
 
     # 1. edit_tool="SmartTool" / "Smart" succeeds and contradictory smart_tool_enabled=False raises PtxValidationError

@@ -12,10 +12,10 @@ from ptxlib import (
     PtxSession,
     PtxSessionBuilder,
     PtxValidationError,
-    patch_window_view,
     write_offline_ptx_session,
 )
-from ptxlib.codec import (
+from ptxlib.patches import patch_window_view
+from ptxlib._core.codec import (
     decrypt_ptx,
     encrypt_ptx,
     find_zchunk_offset,
@@ -27,7 +27,7 @@ from ptxlib.lowlevel import (
     build_zchunk,
     parse_index_0002,
 )
-from ptxlib.writer_index import apply_inserted_top_chunk_index_0002
+from ptxlib._writing.index import apply_inserted_top_chunk_index_0002
 
 
 def _build_synthetic_2016_from_2587(c2587_raw: bytes, *, active_edit: bool, scroll_y: int) -> bytes:
@@ -200,8 +200,8 @@ def test_offline_ptx_writer_defaults_to_edit_top(tmp_path: Path) -> None:
 
 def _inject_indexed_2586_sibling(ptx_bytes: bytes) -> bytes:
     """Insert an indexed ``0x2586`` MIDI Editor sibling window into ``0x2587 -> 0x2551`` and ``0x0002``."""
-    from ptxlib.writer_index import apply_rebuilt_index_0002
-    from ptxlib.writer_primitives import (
+    from ptxlib._writing.index import apply_rebuilt_index_0002
+    from ptxlib._writing.primitives import (
         PtxIndexEntry,
         PtxIndexOccurrence,
         PtxIndexPathStep,
@@ -214,7 +214,7 @@ def _inject_indexed_2586_sibling(ptx_bytes: bytes) -> bytes:
     first_off = c51.children[0].offset
     c51_end = c51.offset + 7 + c51.size
     wcount = struct.unpack_from("<I", c87.raw, first_off - 4)[0]
-    from ptxlib.codec import walk_sequential_zchunks
+    from ptxlib._core.codec import walk_sequential_zchunks
 
     windows, end_w = walk_sequential_zchunks(c87.raw, first_off, wcount, limit=c51_end)
     c2056 = build_zchunk(0x2056, b"\x00" * 41, version=6)
@@ -234,7 +234,7 @@ def _inject_indexed_2586_sibling(ptx_bytes: bytes) -> bytes:
     buf = bytearray(dec)
     old_idx = parse_index_0002(dec)
     assert old_idx is not None
-    from ptxlib.codec import splice_top_chunk
+    from ptxlib._core.codec import splice_top_chunk
 
     splice_top_chunk(buf, 0x2587, new_87)
     apply_rebuilt_index_0002(buf, old_idx, dec)
@@ -396,7 +396,7 @@ def test_window_view_missing_mix_window_keeps_2587_and_2016_consistent_and_upfro
     assert PtxSession.from_bytes(patched).info.active_window == "Edit"
 
     # Upfront validate_write_request rejects invalid active_window / edit_scroll_y
-    from ptxlib.writer_specs import validate_write_request
+    from ptxlib._writing.specs import validate_write_request
 
     sess = PtxSession.from_bytes(base)
     with pytest.raises(PtxValidationError, match="active_window"):

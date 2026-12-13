@@ -12,13 +12,12 @@ from ptxlib import (
     PtxNotFoundError,
     PtxSession,
     PtxSessionBuilder,
-    patch_add_marker,
-    patch_delete_marker,
     verify_directory_0002,
 )
-from ptxlib.codec import find_subchunk_spans, resize_zchunk_ancestors
-from ptxlib.writer_index import build_index_0002_from_scratch
-from ptxlib.writer_primitives import build_zchunk, encode_lp_str, replace_index_0002_chunk
+from ptxlib.patches import patch_add_marker, patch_delete_marker
+from ptxlib._core.codec import find_subchunk_spans, resize_zchunk_ancestors
+from ptxlib._writing.index import build_index_0002_from_scratch
+from ptxlib._writing.primitives import build_zchunk, encode_lp_str, replace_index_0002_chunk
 
 
 def _inject_named_marker_rulers(raw_ptx: bytes, names: list[str]) -> bytes:

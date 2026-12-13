@@ -7,7 +7,6 @@ from pathlib import Path
 import pytest
 
 from ptxlib import (
-    TICKS_PER_QUARTER,
     PtxAraPlugin,
     PtxAudioFile,
     PtxAutomationLane,
@@ -43,9 +42,9 @@ from ptxlib import (
     PtxVideoClip,
     PtxVideoPlacement,
     PtxWarpMarker,
-    decode_insert_parameters,
-    decode_plugin_automation_value,
 )
+from ptxlib.constants import TICKS_PER_QUARTER
+from ptxlib.lowlevel import decode_insert_parameters, decode_plugin_automation_value
 from test_ptx_core import _build_synthetic_ptx
 
 

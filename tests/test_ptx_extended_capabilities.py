@@ -8,7 +8,6 @@ import struct
 import pytest
 
 from ptxlib import (
-    ZERO_TICKS,
     OfflineAudioTrackRequest,
     OfflineGroupRequest,
     OfflineMarkerRequest,
@@ -17,17 +16,16 @@ from ptxlib import (
     PtxPatchBuilder,
     PtxSession,
     PtxValidationError,
-    decrypt_ptx,
-    encrypt_ptx,
-    format_pull_rate,
-    generate_ptx_uuid,
+    write_offline_ptx_session,
+)
+from ptxlib.constants import ZERO_TICKS
+from ptxlib.lowlevel import decrypt_ptx, encrypt_ptx, format_pull_rate, generate_ptx_uuid, validate_index_0002
+from ptxlib.patches import (
     patch_add_marker,
     patch_delete_marker,
     patch_rename_tracks,
     patch_session_settings,
     patch_track_states,
-    validate_index_0002,
-    write_offline_ptx_session,
 )
 from ptxlib.lowlevel import (
     build_aux_or_rf_mixer_strip_261e,
@@ -44,20 +42,15 @@ from ptxlib.lowlevel import (
     serialize_index_0002,
     serialize_marker_2077,
 )
-from ptxlib.models import PTX_MAGIC
-from ptxlib.writer_blueprints import (
+from ptxlib._core.models import PTX_MAGIC
+from ptxlib._writing.blueprints import (
     build_audio_mixer_strip_261c,
     build_audio_ui_entry_2589,
     build_track_entry_251a,
     build_track_summary_2519,
     build_track_uuid_entry_210b,
 )
-from ptxlib.writer_primitives import (
-    PtxIndex0002,
-    PtxIndexEntry,
-    PtxIndexOccurrence,
-    PtxIndexPathStep,
-)
+from ptxlib._writing.primitives import PtxIndex0002, PtxIndexEntry, PtxIndexOccurrence, PtxIndexPathStep
 
 
 def _build_modern_1028(
@@ -380,7 +373,7 @@ def test_non_audio_strip_builders_exact_structure() -> None:
     assert struct.unpack_from("<H", rf_m, 7)[0] == 0x261E
     assert struct.unpack_from("<H", mst_st, 7)[0] == 0x261D
     # Master 0x260D must omit mute/LFE curves and populated pan banks (canonical 1719 B with output bus)
-    from ptxlib.codec import find_subchunks
+    from ptxlib._core.codec import find_subchunks
     d0 = find_subchunks(mst_st, 0x260D)[0]
     assert len(find_subchunks(d0, 0x260A)) == 2  # main volume + trailing curve only (no mute/LFE/pan curves)
     assert struct.unpack_from("<H", vca, 7)[0] == 0x261F and len(vca) == 705
@@ -388,8 +381,8 @@ def test_non_audio_strip_builders_exact_structure() -> None:
 
 
 def test_rename_chunk_sizes_vca_inactive_204d_sep_and_instrument_0002(tmp_path: Path) -> None:
-    from ptxlib.codec import find_subchunks, read_zchunk_at, walk_sequential_zchunks
-    from ptxlib.writer_track_mutations import mutate_2030_markers_for_track_map
+    from ptxlib._core.codec import find_subchunks, read_zchunk_at, walk_sequential_zchunks
+    from ptxlib._writing.track_mutations import mutate_2030_markers_for_track_map
 
     # 1. Blocker #1: Rename with length change must update enclosing 0x261B and 0x102D Z-chunk sizes
     raw = _build_blank_modern_ptx(with_tracks=True)
@@ -460,7 +453,7 @@ def test_rename_chunk_sizes_vca_inactive_204d_sep_and_instrument_0002(tmp_path: 
 
     # 6. Blocker #3: 3-step 0x2624/0x2621/0x2627 Instrument rack index survives rebuild_index_0002
     uid_inst = generate_ptx_uuid()
-    from ptxlib.writer_blueprints import _build_empty_inserts_2627, _build_track_identity_102d
+    from ptxlib._writing.blueprints import _build_empty_inserts_2627, _build_track_identity_102d
     c2621 = build_zchunk(
         0x2621,
         _build_track_identity_102d("Inst_1", uid_inst) + b"\x01\xff\xff\x01" + _build_empty_inserts_2627(11),
@@ -570,7 +563,13 @@ def test_offline_writer_synthesizes_all_track_types_markers_states_and_builder(t
 
 def test_2589_v10_folder_open_hidden_height_preserves_2038_subchunk():
     """Pro Tools 2025.12 ``0x2589`` v10 (6-byte trailer) parses and patches without corrupting ``0x2038``."""
-    from ptxlib.codec import find_2589_trailer_offset, find_subchunks, find_zchunk_offset, resize_zchunk_ancestors, shift_index_0002
+    from ptxlib._core.codec import (
+        find_2589_trailer_offset,
+        find_subchunks,
+        find_zchunk_offset,
+        resize_zchunk_ancestors,
+        shift_index_0002,
+    )
 
     raw_v11 = _build_blank_modern_ptx(with_tracks=True)
     # Downgrade every 0x2589 entry inside 0x2587 from v11 (8-byte trailer) to v10 (6-byte trailer)
@@ -630,7 +629,7 @@ def test_2589_v10_folder_open_hidden_height_preserves_2038_subchunk():
 
 
 def test_find_2589_trailer_offset_variants_and_guards():
-    from ptxlib.codec import find_2589_trailer_offset
+    from ptxlib._core.codec import find_2589_trailer_offset
 
     z2037 = build_zchunk(0x2037, b"", version=1)
     z2038 = build_zchunk(0x2038, z2037 + b"\x00", version=1)

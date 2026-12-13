@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 import platform
 
-from ptxlib.aax_catalog import (
+from ptxlib._core.aax_catalog import (
     AaxPluginCatalog,
     default_aax_cache_dirs,
     default_aax_plugin_dirs,

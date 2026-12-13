@@ -14,12 +14,11 @@ from ptxlib import (
     PtxValidationError,
     clone_protools_wav,
     get_relink_write_status,
-    patch_import_audio,
-    patch_relink_clip,
     read_bwf_metadata,
-    scan_riff_chunks,
     verify_directory_0002,
 )
+from ptxlib.lowlevel import scan_riff_chunks
+from ptxlib.patches import patch_import_audio, patch_relink_clip
 
 
 def _make_pt_bwf_wav(

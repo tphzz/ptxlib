@@ -1,0 +1,1023 @@
+"""Validated Pro Tools ``.ptx`` clip timeline editing, loops, sync points, clip groups, and playlists.
+
+Portions derived from knobmob/ptx-session-kit (MIT), Copyright (c) 2026 John Forward / knobmob prod.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+import struct
+from typing import Any
+
+from .audio_lanes import (
+    apply_lane_replacements_atomic as _apply_lane_replacements_atomic,
+    entry_clip_index as _entry_clip_index,
+    entry_is_compound as _entry_is_compound,
+    entry_is_fade as _entry_is_fade,
+    entry_start_sample as _entry_start_sample,
+    fade_belongs_to_clip as _fade_belongs_to_clip,
+    lane_1052_spans as _lane_1052_spans,
+    rebuild_2628_dims as _rebuild_2628_dims,
+    rebuild_lane_1052 as _rebuild_lane_1052,
+    replace_104f_clip_index as _replace_104f_clip_index,
+    require_1054_lanes as _require_1054_lanes,
+    resolve_audio_track as _resolve_audio_track,
+    track_lane_indices as _track_lane_indices,
+)
+from .document import PtxBuffer, assemble_top_chunks, atomic_ptx_buffer
+from .._core.codec import find_subchunk_spans, read_lp_str, resize_zchunk_ancestors, shift_index_0002, splice_top_chunk
+from .._core.models import (
+    TICK_MASK_56,
+    TRACK_FORMAT_NAME_TO_CODE,
+    ZERO_TICKS,
+    PtxClipLoop,
+    PtxCorruptFileError,
+    PtxNotFoundError,
+    PtxTrack,
+    PtxValidationError,
+    TrackRef,
+)
+from .clips import patch_add_fade_on_buffer
+from .._writing.chunks import (
+    serialize_lane_1052,
+    serialize_placement_104f,
+    serialize_playlist_1014,
+)
+from .._writing.index import build_index_0002_from_scratch
+from .._writing.midi import serialize_clip_group_262b, serialize_clip_loop_242b
+from .._writing.primitives import build_zchunk, encode_lp_str, generate_ptx_uuid, replace_index_0002_chunk
+
+
+def _update_104f_start(raw_1050: bytes, new_start_sample: int) -> bytes:
+    s4f = find_subchunk_spans(raw_1050, 0x104F)
+    if not s4f:
+        return raw_1050
+    buf = bytearray(raw_1050)
+    r4f = s4f[0][0]
+    hi_byte = buf[r4f + 23]
+    val = (new_start_sample & TICK_MASK_56) | (hi_byte << 56)
+    struct.pack_into("<Q", buf, r4f + 16, val)
+    return bytes(buf)
+
+
+def _attach_loop_to_1050(raw_1050: bytes, loop: PtxClipLoop | None) -> bytes:
+    s4f = find_subchunk_spans(raw_1050, 0x104F)
+    if not s4f or len(s4f[0][1]) < 30:
+        raise PtxCorruptFileError("Malformed 0x1050 placement entry")
+    r4f, b4f = s4f[0]
+    ver4f = struct.unpack_from("<H", b4f, 1)[0]
+    prefix = b4f[9:28]  # up through is_group byte (27)
+    old_lp = find_subchunk_spans(b4f, 0x242B, 28)
+    tail = b4f[old_lp[0][0] + len(old_lp[0][1]) :] if old_lp else b4f[29:]
+    if loop is not None:
+        new_4f = build_zchunk(0x104F, prefix + b"\x01" + serialize_clip_loop_242b(loop) + tail, version=ver4f)
+    else:
+        new_4f = build_zchunk(0x104F, prefix + b"\x00" + tail, version=ver4f)
+    ver50 = struct.unpack_from("<H", raw_1050, 1)[0]
+    return build_zchunk(0x1050, raw_1050[9:r4f] + new_4f + raw_1050[r4f + len(b4f) :], version=ver50)
+
+
+def patch_clip_loop_on_buffer(
+    ptx_buf: PtxBuffer, track_ref: TrackRef, start_sample: int, loop: PtxClipLoop | None,
+) -> dict[str, Any]:
+    """Attach or clear a ``0x242B`` clip loop on the audio clip starting at *start_sample*."""
+    trk = _resolve_audio_track(ptx_buf, track_ref)
+    lane_idxs = _track_lane_indices(ptx_buf, trk)
+    c1054_off, lanes = _require_1054_lanes(ptx_buf, lane_idxs)
+    matched = 0
+    updates: list[tuple[int, bytes]] = []
+    for lidx in lane_idxs:
+        entries = [raw for _, raw in find_subchunk_spans(lanes[lidx][1], 0x1050)]
+        updated: list[bytes] = []
+        for ent in entries:
+            if not _entry_is_fade(ent) and _entry_start_sample(ent) == start_sample:
+                updated.append(_attach_loop_to_1050(ent, loop))
+                matched += 1
+            else:
+                updated.append(ent)
+        updates.append((lidx, _rebuild_lane_1052(lanes[lidx][1], updated)))
+    if matched == 0:
+        raise PtxNotFoundError(f"No clip at sample {start_sample} on track {trk.name!r}")
+    _apply_lane_replacements_atomic(ptx_buf, c1054_off, lanes, updates)
+    return {"track": trk.name, "start_sample": start_sample, "loop": loop is not None}
+
+
+def patch_set_sync_point_on_buffer(
+    ptx_buf: PtxBuffer, clip_index: int, sync_offset_samples: int,
+) -> dict[str, Any]:
+    """Set (or clear with ``0``) the multi-width sync point offset on clip *clip_index* in ``0x262A``."""
+    if isinstance(sync_offset_samples, bool) or sync_offset_samples < 0:
+        raise PtxValidationError(f"sync_offset_samples must be >= 0, got {sync_offset_samples}")
+    c262a = ptx_buf.session.chunk_map.get(0x262A)
+    if c262a is None:
+        raise PtxCorruptFileError("Missing 0x262A clips chunk")
+    spans29 = find_subchunk_spans(c262a.raw, 0x2629)
+    if not (0 <= clip_index < len(spans29)) or not (0 <= clip_index < len(ptx_buf.session.clips)):
+        raise PtxNotFoundError(f"Clip index {clip_index} out of range (0..{len(spans29) - 1})")
+    rel29, raw29 = spans29[clip_index]
+    s28 = find_subchunk_spans(raw29, 0x2628)
+    if not s28:
+        raise PtxCorruptFileError(f"Clip {clip_index} missing 0x2628 core")
+    rel28, b28 = s28[0]
+    clip = ptx_buf.session.clips[clip_index]
+    if sync_offset_samples > clip.length_samples and clip.length_samples > 0:
+        raise PtxValidationError(f"sync_offset_samples ({sync_offset_samples}) exceeds clip length ({clip.length_samples})")
+    new_b28 = _rebuild_2628_dims(b28, clip.start_sample, sync_offset_samples, clip.length_samples, clip.original_timestamp_samples, clip.user_timestamp_samples)
+    abs29 = c262a.offset + rel29
+    abs28 = abs29 + rel28
+    delta = len(new_b28) - len(b28)
+    snapshot = bytes(ptx_buf.data)
+    try:
+        ptx_buf.data[abs28 : abs28 + len(b28)] = new_b28
+        if delta != 0:
+            resize_zchunk_ancestors(ptx_buf.data, [c262a.offset, abs29], delta)
+            shift_index_0002(ptx_buf.data, abs28 + len(b28), delta)
+    except BaseException:
+        ptx_buf.replace_data(bytearray(snapshot))
+        raise
+    ptx_buf.invalidate()
+    return {"clip_index": clip_index, "sync_point_samples": sync_offset_samples}
+
+
+def patch_move_clip_on_buffer(
+    ptx_buf: PtxBuffer, track_ref: TrackRef, from_sample: int, to_sample: int,
+) -> dict[str, Any]:
+    """Move a clip placement (and attached fades) from *from_sample* to *to_sample*, sorting chronologically."""
+    if isinstance(to_sample, bool) or not isinstance(to_sample, int) or not (0 <= to_sample <= TICK_MASK_56):
+        raise PtxValidationError(f"Target sample must be in 0..{TICK_MASK_56}, got {to_sample!r}")
+    trk = _resolve_audio_track(ptx_buf, track_ref)
+    lane_idxs = _track_lane_indices(ptx_buf, trk)
+    c1054_off, lanes = _require_1054_lanes(ptx_buf, lane_idxs)
+    clip_len = next((c.length_samples for c in trk.clips if c.start_sample == from_sample), 0)
+    fade_types = {f.index: f.fade_type for f in ptx_buf.session.fades}
+    shift = to_sample - from_sample
+    matched = 0
+    updates: list[tuple[int, bytes]] = []
+    for lidx in lane_idxs:
+        entries = [raw for _, raw in find_subchunk_spans(lanes[lidx][1], 0x1050)]
+        new_entries: list[bytes] = []
+        for ent in entries:
+            pos = _entry_start_sample(ent)
+            if not _entry_is_fade(ent) and pos == from_sample:
+                new_entries.append(_update_104f_start(ent, to_sample))
+                matched += 1
+            elif _entry_is_fade(ent) and _fade_belongs_to_clip(ent, pos, from_sample, clip_len, fade_types):
+                new_entries.append(_update_104f_start(ent, max(0, pos + shift)))
+            else:
+                new_entries.append(ent)
+        updates.append((lidx, _rebuild_lane_1052(lanes[lidx][1], new_entries)))
+    if matched == 0:
+        raise PtxNotFoundError(f"No clip at sample {from_sample} on track {trk.name!r}")
+    _apply_lane_replacements_atomic(ptx_buf, c1054_off, lanes, updates)
+    return {"track": trk.name, "from_sample": from_sample, "to_sample": to_sample}
+
+
+def patch_delete_clip_on_buffer(ptx_buf: PtxBuffer, track_ref: TrackRef, start_sample: int) -> dict[str, Any]:
+    """Remove clip placement (+ attached fades) at *start_sample*, retaining its region in ``0x262A``."""
+    trk = _resolve_audio_track(ptx_buf, track_ref)
+    lane_idxs = _track_lane_indices(ptx_buf, trk)
+    c1054_off, lanes = _require_1054_lanes(ptx_buf, lane_idxs)
+    clip_len = next((c.length_samples for c in trk.clips if c.start_sample == start_sample), 0)
+    fade_types = {f.index: f.fade_type for f in ptx_buf.session.fades}
+    removed = 0
+    updates: list[tuple[int, bytes]] = []
+    for lidx in lane_idxs:
+        entries = [raw for _, raw in find_subchunk_spans(lanes[lidx][1], 0x1050)]
+        kept: list[bytes] = []
+        for ent in entries:
+            pos = _entry_start_sample(ent)
+            if not _entry_is_fade(ent) and pos == start_sample:
+                removed += 1
+            elif _entry_is_fade(ent) and _fade_belongs_to_clip(ent, pos, start_sample, clip_len, fade_types):
+                continue
+            else:
+                kept.append(ent)
+        updates.append((lidx, _rebuild_lane_1052(lanes[lidx][1], kept)))
+    if removed == 0:
+        raise PtxNotFoundError(f"No clip at sample {start_sample} on track {trk.name!r}")
+    _apply_lane_replacements_atomic(ptx_buf, c1054_off, lanes, updates)
+    return {"track": trk.name, "start_sample": start_sample, "removed": removed}
+
+
+def patch_place_clip_on_buffer(
+    ptx_buf: PtxBuffer, track_ref: TrackRef, from_sample: int, to_sample: int,
+) -> dict[str, Any]:
+    """Duplicate an existing clip placement at *from_sample* onto *to_sample* on the same track."""
+    if isinstance(to_sample, bool) or not isinstance(to_sample, int) or not (0 <= to_sample <= TICK_MASK_56):
+        raise PtxValidationError(f"Target sample must be in 0..{TICK_MASK_56}, got {to_sample!r}")
+    trk = _resolve_audio_track(ptx_buf, track_ref)
+    lane_idxs = _track_lane_indices(ptx_buf, trk)
+    c1054_off, lanes = _require_1054_lanes(ptx_buf, lane_idxs)
+    placed = 0
+    updates: list[tuple[int, bytes]] = []
+    for lidx in lane_idxs:
+        entries = [raw for _, raw in find_subchunk_spans(lanes[lidx][1], 0x1050)]
+        dups = [_update_104f_start(ent, to_sample) for ent in entries if not _entry_is_fade(ent) and _entry_start_sample(ent) == from_sample]
+        if dups:
+            placed += len(dups)
+            updates.append((lidx, _rebuild_lane_1052(lanes[lidx][1], [*entries, *dups])))
+    if placed == 0:
+        raise PtxNotFoundError(f"No clip at sample {from_sample} on track {trk.name!r}")
+    _apply_lane_replacements_atomic(ptx_buf, c1054_off, lanes, updates)
+    return {"track": trk.name, "from_sample": from_sample, "to_sample": to_sample}
+
+
+def _clip_reference_counts(ptx_buf: PtxBuffer) -> dict[int, int]:
+    counts: dict[int, int] = {}
+    c1054 = ptx_buf.session.chunk_map.get(0x1054)
+    if c1054 is not None:
+        for _, lane_raw in _lane_1052_spans(c1054.raw):
+            for _, ent in find_subchunk_spans(lane_raw, 0x1050):
+                if _entry_is_fade(ent):
+                    continue
+                s4f = find_subchunk_spans(ent, 0x104F)
+                if s4f and len(s4f[0][1]) >= 28 and s4f[0][1][27] == 0:
+                    cidx = int(struct.unpack_from("<I", s4f[0][1], 11)[0])
+                    counts[cidx] = counts.get(cidx, 0) + 1
+    for comp in ptx_buf.session.compound_clips:
+        for mem in comp.members:
+            counts[mem.clip_index] = counts.get(mem.clip_index, 0) + 1
+    return counts
+
+
+def _apply_2629_trim(
+    ptx_buf: PtxBuffer,
+    clip_idx: int,
+    new_src: int,
+    new_sync: int,
+    new_len: int,
+    *,
+    clone: bool,
+    new_name: str | None = None,
+    is_virtual: bool | None = None,
+    reset_clip_gain: bool = False,
+) -> int:
+    c262a = ptx_buf.session.chunk_map.get(0x262A)
+    if c262a is None or len(c262a.raw) < 13:
+        raise PtxCorruptFileError("Missing or truncated 0x262A clips chunk")
+    spans29 = find_subchunk_spans(c262a.raw, 0x2629)
+    if not (0 <= clip_idx < len(spans29)) or not (0 <= clip_idx < len(ptx_buf.session.clips)):
+        raise PtxCorruptFileError(f"Clip index {clip_idx} out of range in 0x262A")
+    clip = ptx_buf.session.clips[clip_idx]
+    rel29, raw29 = spans29[clip_idx]
+    s28 = find_subchunk_spans(raw29, 0x2628)
+    if not s28:
+        raise PtxCorruptFileError(f"Clip {clip_idx} missing 0x2628 core")
+    rel28, b28 = s28[0]
+    new_b28 = _rebuild_2628_dims(
+        b28, new_src, new_sync, new_len, clip.original_timestamp_samples, clip.user_timestamp_samples,
+        new_name=new_name, is_virtual=is_virtual,
+    )
+    b28_ver = struct.unpack_from("<H", b28, 1)[0]
+    if reset_clip_gain:
+        b28_mut = bytearray(new_b28)
+        if b28_ver >= 5 and len(b28_mut) >= 31:
+            struct.pack_into("<i", b28_mut, len(b28_mut) - 22, -1)
+        elif b28_ver == 4 and len(b28_mut) >= 15 and b28_mut[-2:] == b"\x00\x00":
+            struct.pack_into("<i", b28_mut, len(b28_mut) - 6, -1)
+        new_b28 = bytes(b28_mut)
+    if clone:
+        old_cnt = struct.unpack_from("<I", c262a.raw, 9)[0]
+        ver29 = struct.unpack_from("<H", raw29, 1)[0]
+        tail = raw29[rel28 + len(b28) :]
+        if b28_ver >= 5 and len(new_b28) >= 25 and len(b28) >= 25:
+            old_guid = b28[-16:]
+            new_guid = generate_ptx_uuid()
+            new_b28 = new_b28[:-16] + new_guid
+            if len(tail) >= 39 and tail[23:39] == old_guid:
+                tail = tail[:23] + new_guid + tail[39:]
+        cloned_29 = build_zchunk(0x2629, raw29[9:rel28] + new_b28 + tail, version=ver29)
+        last_rel, last_raw = spans29[-1]
+        ins_pos = c262a.offset + last_rel + len(last_raw)
+        struct.pack_into("<I", ptx_buf.data, c262a.offset + 9, old_cnt + 1)
+        ptx_buf.data[ins_pos:ins_pos] = cloned_29
+        resize_zchunk_ancestors(ptx_buf.data, [c262a.offset], len(cloned_29))
+        shift_index_0002(ptx_buf.data, ins_pos, len(cloned_29))
+        ptx_buf.invalidate()
+        return old_cnt
+    abs29 = c262a.offset + rel29
+    abs28 = abs29 + rel28
+    delta = len(new_b28) - len(b28)
+    ptx_buf.data[abs28 : abs28 + len(b28)] = new_b28
+    if delta != 0:
+        resize_zchunk_ancestors(ptx_buf.data, [c262a.offset, abs29], delta)
+        shift_index_0002(ptx_buf.data, abs28 + len(b28), delta)
+    ptx_buf.invalidate()
+    return clip_idx
+
+
+def _validate_trim_targets(
+    ptx_buf: PtxBuffer, trk: PtxTrack, start_sample: int, new_start_sample: int, new_end_sample: int,
+) -> list[tuple[int, int, int]]:
+    plcs = [c for c in trk.clips if c.start_sample == start_sample]
+    if not plcs:
+        raise PtxNotFoundError(f"No clip at sample {start_sample} on track {trk.name!r}")
+    if any(p.is_compound for p in plcs):
+        raise PtxValidationError("Cannot trim a compound clip group directly; dissolve it first")
+    head_delta = new_start_sample - start_sample
+    new_len = new_end_sample - new_start_sample
+    af_map = {af.index: af for af in ptx_buf.session.audio_files}
+    plan: list[tuple[int, int, int]] = []
+    for plc_idx in sorted({p.clip_index for p in plcs}, reverse=True):
+        if not (0 <= plc_idx < len(ptx_buf.session.clips)):
+            raise PtxCorruptFileError(f"Clip index {plc_idx} out of range")
+        clip = ptx_buf.session.clips[plc_idx]
+        new_src = clip.start_sample + head_delta
+        if new_src < 0:
+            raise PtxValidationError(f"Trim exceeds audio file start for clip {clip.name!r}")
+        af = af_map.get(clip.audio_file_index) if clip.audio_file_index is not None else None
+        if af is not None and af.length_samples > 0 and new_src + new_len > af.length_samples:
+            raise PtxValidationError(f"Trim exceeds audio file length ({af.length_samples}) for clip {clip.name!r}")
+        new_sync = min(new_len, max(0, clip.sync_point_samples - head_delta)) if clip.sync_point_samples > 0 else 0
+        plan.append((plc_idx, new_src, new_sync))
+    return plan
+
+
+def patch_trim_clip_on_buffer(
+    ptx_buf: PtxBuffer, track_ref: TrackRef, start_sample: int, new_start_sample: int, new_end_sample: int,
+) -> dict[str, Any]:
+    """Trim an audio clip placement to ``[new_start_sample, new_end_sample)`` (cloning shared clips)."""
+    if (
+        isinstance(new_start_sample, bool) or not isinstance(new_start_sample, int)
+        or isinstance(new_end_sample, bool) or not isinstance(new_end_sample, int)
+        or new_start_sample < 0 or new_end_sample <= new_start_sample or new_end_sample > TICK_MASK_56
+    ):
+        raise PtxValidationError(f"Invalid trim range [{new_start_sample!r}, {new_end_sample!r})")
+    trk = _resolve_audio_track(ptx_buf, track_ref)
+    plan = _validate_trim_targets(ptx_buf, trk, start_sample, new_start_sample, new_end_sample)
+    new_len = new_end_sample - new_start_sample
+    ref_counts = _clip_reference_counts(ptx_buf)
+    snapshot = bytes(ptx_buf.data)
+    try:
+        remapped: dict[int, int] = {}
+        for plc_idx, new_src, new_sync in plan:
+            out_idx = _apply_2629_trim(ptx_buf, plc_idx, new_src, new_sync, new_len, clone=(ref_counts.get(plc_idx, 0) > 1))
+            if out_idx != plc_idx:
+                remapped[plc_idx] = out_idx
+        if remapped:
+            lane_idxs = _track_lane_indices(ptx_buf, _resolve_audio_track(ptx_buf, trk.name))
+            c1054_off, lanes = _require_1054_lanes(ptx_buf, lane_idxs)
+            updates: list[tuple[int, bytes]] = []
+            for lidx in lane_idxs:
+                entries = [raw for _, raw in find_subchunk_spans(lanes[lidx][1], 0x1050)]
+                upd = []
+                for ent in entries:
+                    if not _entry_is_fade(ent) and _entry_start_sample(ent) == start_sample:
+                        old_i = _entry_clip_index(ent)
+                        upd.append(_replace_104f_clip_index(ent, remapped[old_i]) if (old_i is not None and old_i in remapped) else ent)
+                    else:
+                        upd.append(ent)
+                updates.append((lidx, _rebuild_lane_1052(lanes[lidx][1], upd)))
+            _apply_lane_replacements_atomic(ptx_buf, c1054_off, lanes, updates)
+        if new_start_sample != start_sample:
+            patch_move_clip_on_buffer(ptx_buf, trk.name, start_sample, new_start_sample)
+    except BaseException:
+        ptx_buf.replace_data(bytearray(snapshot))
+        raise
+    return {"track": trk.name, "new_start_sample": new_start_sample, "new_end_sample": new_end_sample}
+
+
+def patch_split_clip_on_buffer(
+    ptx_buf: PtxBuffer, track_ref: TrackRef, start_sample: int, split_at_sample: int,
+) -> dict[str, Any]:
+    """Split an audio clip starting at *start_sample* into left & right clips at *split_at_sample*."""
+    if isinstance(split_at_sample, bool) or not isinstance(split_at_sample, int):
+        raise PtxValidationError(f"split_at_sample must be an int, got {split_at_sample!r}")
+    trk = _resolve_audio_track(ptx_buf, track_ref)
+    plcs = [c for c in trk.clips if c.start_sample == start_sample]
+    if not plcs:
+        raise PtxNotFoundError(f"No clip at sample {start_sample} on track {trk.name!r}")
+    if any(p.is_compound for p in plcs):
+        raise PtxValidationError("Cannot split a compound clip group directly; dissolve it first")
+    orig_len = plcs[0].length_samples
+    if not (start_sample < split_at_sample < start_sample + orig_len):
+        raise PtxValidationError(f"split_at_sample ({split_at_sample}) must lie strictly inside ({start_sample}, {start_sample + orig_len})")
+    left_len = split_at_sample - start_sample
+    right_len = (start_sample + orig_len) - split_at_sample
+    lane_idxs = _track_lane_indices(ptx_buf, trk)
+    plc_meta = {p.channel: (p.flags, p.color_index, p.is_muted, p.is_time_locked, p.is_edit_locked) for p in plcs}
+
+    snapshot = bytes(ptx_buf.data)
+    try:
+        new_right_indices: dict[int, int] = {}
+        for ch_plc in sorted(plcs, key=lambda p: p.channel):
+            if not (0 <= ch_plc.clip_index < len(ptx_buf.session.clips)):
+                raise PtxCorruptFileError(f"Clip index {ch_plc.clip_index} out of range")
+            clip = ptx_buf.session.clips[ch_plc.clip_index]
+            new_right_indices[ch_plc.channel] = _apply_2629_trim(
+                ptx_buf, ch_plc.clip_index, clip.start_sample + left_len, 0, right_len, clone=True,
+            )
+        patch_trim_clip_on_buffer(ptx_buf, trk.name, start_sample, start_sample, split_at_sample)
+        c1054_off, lanes = _require_1054_lanes(ptx_buf, lane_idxs)
+        updates: list[tuple[int, bytes]] = []
+        for ch_i, lidx in enumerate(lane_idxs):
+            r_idx = new_right_indices.get(ch_i)
+            if r_idx is None:
+                continue
+            entries = [raw for _, raw in find_subchunk_spans(lanes[lidx][1], 0x1050)]
+            fl, cidx, muted, tlock, elock = plc_meta.get(ch_i, (3, 0xFFFE, False, False, False))
+            r4f = serialize_placement_104f(
+                r_idx, split_at_sample, flags=fl or 3, color_index=cidx,
+                is_muted=muted, is_time_locked=tlock, is_edit_locked=elock,
+            )
+            entries.append(build_zchunk(0x1050, r4f + b"\x00\x01\x01", version=3))
+            updates.append((lidx, _rebuild_lane_1052(lanes[lidx][1], entries)))
+        _apply_lane_replacements_atomic(ptx_buf, c1054_off, lanes, updates)
+    except BaseException:
+        ptx_buf.replace_data(bytearray(snapshot))
+        raise
+    return {"track": trk.name, "split_at_sample": split_at_sample, "right_clip_indices": new_right_indices}
+
+
+def patch_add_playlist_on_buffer(ptx_buf: PtxBuffer, track_ref: TrackRef, playlist_name: str) -> dict[str, Any]:
+    """Append a new empty alternate playlist (``0x1014`` + ``0x1052`` lanes) for an Audio track."""
+    if not playlist_name.strip():
+        raise PtxValidationError("playlist_name cannot be empty")
+    trk = _resolve_audio_track(ptx_buf, track_ref)
+    c1054 = ptx_buf.session.chunk_map.get(0x1054)
+    c1015 = ptx_buf.session.chunk_map.get(0x1015)
+    if c1054 is None or c1015 is None or len(c1054.raw) < 13 or len(c1015.raw) < 13:
+        raise PtxCorruptFileError("Missing or truncated 0x1054 or 0x1015 playlist chunks")
+    has_idx = 0x0002 in ptx_buf.session.chunk_map
+    old_lane_cnt = struct.unpack_from("<I", c1054.raw, 9)[0]
+    new_lane_idxs = list(range(old_lane_cnt, old_lane_cnt + trk.channel_count))
+    new_lanes = b"".join(serialize_lane_1052(playlist_name, ()) for _ in range(trk.channel_count))
+    old_pl_cnt = struct.unpack_from("<I", c1015.raw, 9)[0]
+    fmt_code = TRACK_FORMAT_NAME_TO_CODE.get(trk.format.lower(), (1 if trk.channel_count >= 2 else 0, trk.channel_count))[0]
+    c1014 = serialize_playlist_1014(playlist_name, new_lane_idxs, generate_ptx_uuid(), format_code=fmt_code)
+
+    t4829 = find_subchunk_spans(c1015.raw, 0x4829)
+    ins15 = c1015.offset + (t4829[0][0] if t4829 else 7 + c1015.size)
+    t4828 = find_subchunk_spans(c1054.raw, 0x4828)
+    ins54 = c1054.offset + (t4828[0][0] if t4828 else 7 + c1054.size)
+
+    ops = sorted(
+        [(ins15, c1015.offset, old_pl_cnt + 1, c1014), (ins54, c1054.offset, old_lane_cnt + trk.channel_count, new_lanes)],
+        key=lambda x: x[0],
+        reverse=True,
+    )
+    snapshot = bytes(ptx_buf.data)
+    try:
+        for ins_pos, parent_off, new_cnt, payload in ops:
+            struct.pack_into("<I", ptx_buf.data, parent_off + 9, new_cnt)
+            ptx_buf.data[ins_pos:ins_pos] = payload
+            resize_zchunk_ancestors(ptx_buf.data, [parent_off], len(payload))
+        if has_idx:
+            replace_index_0002_chunk(ptx_buf.data, build_index_0002_from_scratch(bytes(ptx_buf.data)))
+    except BaseException:
+        ptx_buf.replace_data(bytearray(snapshot))
+        raise
+    ptx_buf.invalidate()
+    return {"track": trk.name, "playlist_name": playlist_name, "playlist_index": old_pl_cnt, "lane_indices": new_lane_idxs}
+
+
+def patch_fix_anonymous_playlists_on_buffer(ptx_buf: PtxBuffer) -> dict[str, Any]:
+    """Fill anonymous (empty-name) ``0x1052`` lanes using their owning ``0x1014`` playlist name."""
+    c1054 = ptx_buf.session.chunk_map.get(0x1054)
+    if c1054 is None:
+        return {"fixed": 0}
+    lane_owner: dict[int, str] = {}
+    for pl in ptx_buf.session.playlists:
+        for lidx in pl.lane_indices:
+            if pl.name:
+                lane_owner.setdefault(lidx, pl.name)
+    lanes = _lane_1052_spans(c1054.raw)
+    updates: list[tuple[int, bytes]] = []
+    for lidx, (_, lane_raw) in enumerate(lanes):
+        nm, after = read_lp_str(lane_raw, 9, max_len=256)
+        if not nm and lidx in lane_owner:
+            ver = struct.unpack_from("<H", lane_raw, 1)[0]
+            updates.append((lidx, build_zchunk(0x1052, encode_lp_str(lane_owner[lidx]) + lane_raw[after:], version=ver)))
+    if updates:
+        _apply_lane_replacements_atomic(ptx_buf, c1054.offset, lanes, updates)
+    return {"fixed": len(updates)}
+
+
+def _upsert_2428_member_lanes(ptx_buf: PtxBuffer, member_lanes: Sequence[bytes], group_name: str) -> tuple[int, int]:
+    cmap = ptx_buf.session.chunk_map
+    has_idx = 0x0002 in cmap
+    c2428, c2424, c2426 = cmap.get(0x2428), cmap.get(0x2424), cmap.get(0x2426)
+
+    existing_lanes = [raw for _, raw in find_subchunk_spans(c2428.raw, 0x1052)] if c2428 is not None else []
+    mpl_base = len(existing_lanes)
+    all_lanes = [*existing_lanes, *member_lanes]
+    inner_54 = build_zchunk(
+        0x1054,
+        struct.pack("<I", len(all_lanes)) + b"".join(all_lanes) + build_zchunk(0x4828, b"\x00\x00\x00\x00", version=2),
+        version=2,
+    )
+    new_2428 = build_zchunk(0x2428, inner_54, version=c2428.version if c2428 is not None else 1)
+
+    old_2423 = [raw for _, raw in find_subchunk_spans(c2424.raw, 0x2423)] if c2424 is not None else []
+    pt_gid = len(old_2423)
+    b2423 = build_zchunk(0x2423, struct.pack("<I", pt_gid) + encode_lp_str(group_name) + (b"\x00" * 5), version=4)
+    new_2424 = build_zchunk(0x2424, struct.pack("<I", pt_gid + 1) + b"".join(old_2423) + b2423, version=1)
+
+    old_2425 = [raw for _, raw in find_subchunk_spans(c2426.raw, 0x2425)] if c2426 is not None else []
+    b2425_body = (
+        struct.pack("<I", 1) + (b"\x00" * 5) + struct.pack("<I", 2)
+        + encode_lp_str("SessionPrep") + encode_lp_str("ClipGroup") + generate_ptx_uuid()[:4] + (b"\x00" * 6)
+    )
+    b2425 = build_zchunk(0x2425, b2425_body, version=2)
+    new_2426 = build_zchunk(0x2426, struct.pack("<I", len(old_2425) + 1) + b"".join(old_2425) + b2425, version=1)
+
+    replacements: dict[int, bytes] = {}
+    insertions: list[tuple[int, bytes, tuple[int, ...]]] = []
+    for tag, existing, payload in ((0x2428, c2428, new_2428), (0x2424, c2424, new_2424), (0x2426, c2426, new_2426)):
+        if existing is not None:
+            replacements[tag] = payload
+        else:
+            insertions.append((tag, payload, (0x202B, 0x2624)))
+
+    new_buf = assemble_top_chunks(bytes(ptx_buf.data), replacements, insertions=tuple(insertions))
+    if has_idx:
+        replace_index_0002_chunk(new_buf, build_index_0002_from_scratch(bytes(new_buf)))
+    ptx_buf.replace_data(new_buf)
+    return mpl_base, pt_gid
+
+
+def patch_create_clip_group_on_buffer(
+    ptx_buf: PtxBuffer, track_ref: TrackRef, start_sample: int, end_sample: int, group_name: str,
+) -> dict[str, Any]:
+    """Bundle placements within ``[start_sample, end_sample)`` on *track_ref* into a Clip Group (``0x262C``/``0x2428``)."""
+    if not group_name.strip() or end_sample <= start_sample:
+        raise PtxValidationError("Invalid clip group name or sample range")
+    trk = _resolve_audio_track(ptx_buf, track_ref)
+    lane_idxs = _track_lane_indices(ptx_buf, trk)
+    _, lanes = _require_1054_lanes(ptx_buf, lane_idxs)
+    if ptx_buf.session.chunk_map.get(0x262C) is None:
+        raise PtxCorruptFileError("Missing 0x262C clip-groups chunk")
+    member_lanes: list[bytes] = []
+    remaining_per_lane: dict[int, list[bytes]] = {}
+    for lidx in lane_idxs:
+        entries = [raw for _, raw in find_subchunk_spans(lanes[lidx][1], 0x1050)]
+        inside = [e for e in entries if start_sample <= _entry_start_sample(e) < end_sample]
+        outside = [e for e in entries if not (start_sample <= _entry_start_sample(e) < end_sample)]
+        if not inside:
+            raise PtxNotFoundError(f"No placements inside [{start_sample}, {end_sample}) on track {trk.name!r}")
+        rebased = [_update_104f_start(e, ZERO_TICKS + (_entry_start_sample(e) - start_sample)) for e in inside]
+        member_lanes.append(
+            build_zchunk(0x1052, encode_lp_str("?") + struct.pack("<I", len(rebased)) + b"".join(rebased) + b"\x01\x00", version=3)
+        )
+        remaining_per_lane[lidx] = outside
+
+    snapshot = bytes(ptx_buf.data)
+    try:
+        mpl_base, pt_gid = _upsert_2428_member_lanes(ptx_buf, member_lanes, group_name)
+        c262c = ptx_buf.session.chunk_map[0x262C]
+        existing_grps = [raw for _, raw in find_subchunk_spans(c262c.raw, 0x262B)]
+        old_gc = len(existing_grps)
+        grp_blocks = [
+            serialize_clip_group_262b(
+                group_name, start_pos=start_sample, length_pos=end_sample - start_sample,
+                member_playlist_index=mpl_base + ch_i, group_id=pt_gid, channel_index=ch_i,
+            )
+            for ch_i in range(len(lane_idxs))
+        ]
+        new_262c = build_zchunk(
+            0x262C,
+            struct.pack("<I", old_gc + len(grp_blocks)) + b"".join(existing_grps) + b"".join(grp_blocks) + b"\x00\x00\x00\x00",
+            version=c262c.version,
+        )
+        splice_top_chunk(ptx_buf.data, 0x262C, new_262c)
+        ptx_buf.invalidate()
+
+        c1054_off, lanes_after = _require_1054_lanes(ptx_buf, lane_idxs)
+        updates: list[tuple[int, bytes]] = []
+        for ch_i, lidx in enumerate(lane_idxs):
+            grp_plc = build_zchunk(0x1050, serialize_placement_104f(old_gc + ch_i, start_sample, is_compound=True) + b"\x00\x01\x01", version=3)
+            updates.append((lidx, _rebuild_lane_1052(lanes_after[lidx][1], [*remaining_per_lane[lidx], grp_plc])))
+        _apply_lane_replacements_atomic(ptx_buf, c1054_off, lanes_after, updates)
+    except BaseException:
+        ptx_buf.replace_data(bytearray(snapshot))
+        raise
+    return {"track": trk.name, "group_name": group_name, "group_index": old_gc}
+
+
+def patch_dissolve_clip_group_on_buffer(
+    ptx_buf: PtxBuffer, track_ref: TrackRef, group_name_or_start: str | int,
+) -> dict[str, Any]:
+    """Dissolve a clip group on *track_ref*, rebasing its ``0x2428`` member placements back onto the track."""
+    trk = _resolve_audio_track(ptx_buf, track_ref)
+    target = next(
+        (
+            c for c in trk.clips
+            if c.is_compound and (
+                (isinstance(group_name_or_start, int) and not isinstance(group_name_or_start, bool) and c.start_sample == group_name_or_start)
+                or (isinstance(group_name_or_start, str) and c.clip_name == group_name_or_start)
+            )
+        ),
+        None,
+    )
+    if target is None:
+        raise PtxNotFoundError(f"Clip group {group_name_or_start!r} not found on track {trk.name!r}")
+    c2428 = ptx_buf.session.chunk_map.get(0x2428)
+    if c2428 is None:
+        raise PtxCorruptFileError("Missing 0x2428 clip-group member playlists chunk")
+    member_lanes_all = find_subchunk_spans(c2428.raw, 0x1052)
+    lane_idxs = _track_lane_indices(ptx_buf, trk)
+    c1054_off, lanes = _require_1054_lanes(ptx_buf, lane_idxs)
+    comp = ptx_buf.session.compound_clips[target.clip_index] if target.clip_index < len(ptx_buf.session.compound_clips) else None
+    base_mpl = comp.member_playlist_index if (comp and comp.member_playlist_index is not None) else target.clip_index
+    rebased_count = 0
+    updates: list[tuple[int, bytes]] = []
+    for ch_i, lidx in enumerate(lane_idxs):
+        entries = [raw for _, raw in find_subchunk_spans(lanes[lidx][1], 0x1050)]
+        kept = [
+            e for e in entries
+            if not (not _entry_is_fade(e) and _entry_is_compound(e) and _entry_start_sample(e) == target.start_sample)
+        ]
+        mpl_i = base_mpl + ch_i
+        if 0 <= mpl_i < len(member_lanes_all):
+            members = [raw for _, raw in find_subchunk_spans(member_lanes_all[mpl_i][1], 0x1050)]
+            rebased = [
+                _update_104f_start(
+                    m,
+                    ((p - ZERO_TICKS) if (p := _entry_start_sample(m)) >= ZERO_TICKS else p) + target.start_sample,
+                )
+                for m in members
+            ]
+            rebased_count += len(rebased)
+            kept.extend(rebased)
+        updates.append((lidx, _rebuild_lane_1052(lanes[lidx][1], kept)))
+    _apply_lane_replacements_atomic(ptx_buf, c1054_off, lanes, updates)
+    return {"track": trk.name, "dissolved": target.clip_name, "restored_placements": rebased_count}
+
+
+def _append_262c_clip_groups(ptx_buf: PtxBuffer, grp_blocks: Sequence[bytes]) -> int:
+    has_idx = 0x0002 in ptx_buf.session.chunk_map
+    c262c = ptx_buf.session.chunk_map.get(0x262C)
+    if c262c is not None:
+        existing_grps = [raw for _, raw in find_subchunk_spans(c262c.raw, 0x262B)]
+        old_gc = len(existing_grps)
+        new_262c = build_zchunk(
+            0x262C,
+            struct.pack("<I", old_gc + len(grp_blocks)) + b"".join(existing_grps) + b"".join(grp_blocks) + b"\x00\x00\x00\x00",
+            version=c262c.version,
+        )
+        splice_top_chunk(ptx_buf.data, 0x262C, new_262c)
+        ptx_buf.invalidate()
+        return old_gc
+    new_262c = build_zchunk(
+        0x262C, struct.pack("<I", len(grp_blocks)) + b"".join(grp_blocks) + b"\x00\x00\x00\x00", version=1,
+    )
+    new_buf = assemble_top_chunks(bytes(ptx_buf.data), {}, insertions=((0x262C, new_262c, (0x2637, 0x204D)),))
+    if has_idx:
+        replace_index_0002_chunk(new_buf, build_index_0002_from_scratch(bytes(new_buf)))
+    ptx_buf.replace_data(new_buf)
+    return 0
+
+
+def patch_create_empty_clip_group_on_buffer(
+    ptx_buf: PtxBuffer, track_ref: TrackRef, start_sample: int, end_sample: int, group_name: str,
+) -> dict[str, Any]:
+    """Create a named empty Clip Group spanning ``[start_sample, end_sample)`` on *track_ref*."""
+    if (
+        not group_name.strip()
+        or isinstance(start_sample, bool) or not isinstance(start_sample, int)
+        or isinstance(end_sample, bool) or not isinstance(end_sample, int)
+        or start_sample < 0 or end_sample <= start_sample or end_sample > TICK_MASK_56
+    ):
+        raise PtxValidationError("Invalid empty clip group name or sample range")
+    trk = _resolve_audio_track(ptx_buf, track_ref)
+    lane_idxs = _track_lane_indices(ptx_buf, trk)
+    _require_1054_lanes(ptx_buf, lane_idxs)
+    empty_lanes = [
+        build_zchunk(0x1052, encode_lp_str("?") + struct.pack("<I", 0) + b"\x01\x00", version=3)
+        for _ in lane_idxs
+    ]
+    snapshot = bytes(ptx_buf.data)
+    try:
+        mpl_base, pt_gid = _upsert_2428_member_lanes(ptx_buf, empty_lanes, group_name)
+        grp_blocks = [
+            serialize_clip_group_262b(
+                group_name, start_pos=start_sample, length_pos=end_sample - start_sample,
+                member_playlist_index=mpl_base + ch_i, group_id=pt_gid, channel_index=ch_i,
+            )
+            for ch_i in range(len(lane_idxs))
+        ]
+        old_gc = _append_262c_clip_groups(ptx_buf, grp_blocks)
+        c1054_off, lanes_after = _require_1054_lanes(ptx_buf, lane_idxs)
+        updates: list[tuple[int, bytes]] = []
+        for ch_i, lidx in enumerate(lane_idxs):
+            existing = [raw for _, raw in find_subchunk_spans(lanes_after[lidx][1], 0x1050)]
+            grp_plc = build_zchunk(
+                0x1050, serialize_placement_104f(old_gc + ch_i, start_sample, is_compound=True) + b"\x00\x01\x01",
+                version=3,
+            )
+            updates.append((lidx, _rebuild_lane_1052(lanes_after[lidx][1], [*existing, grp_plc])))
+        _apply_lane_replacements_atomic(ptx_buf, c1054_off, lanes_after, updates)
+    except BaseException:
+        ptx_buf.replace_data(bytearray(snapshot))
+        raise
+    return {"track": trk.name, "group_name": group_name, "group_index": old_gc, "empty": True}
+
+
+def _resolve_clip_definition_index(ptx_buf: PtxBuffer, source_clip: str | int) -> int:
+    clips = ptx_buf.session.clips
+    if isinstance(source_clip, bool):
+        raise PtxValidationError(f"Invalid clip reference: {source_clip!r}")
+    if isinstance(source_clip, int):
+        if not (0 <= source_clip < len(clips)):
+            raise PtxNotFoundError(f"Clip index {source_clip} out of range (0..{len(clips) - 1})")
+        return source_clip
+    exact = [c.index for c in clips if c.name == source_clip]
+    matches = exact or [c.index for c in clips if c.name.lower() == source_clip.lower()]
+    if not matches:
+        raise PtxNotFoundError(f"Clip {source_clip!r} not found in .ptx session")
+    if len(matches) > 1:
+        raise PtxValidationError(f"Clip name {source_clip!r} is ambiguous ({len(matches)} matches); pass clip index")
+    return matches[0]
+
+
+def patch_create_subclip_on_buffer(
+    ptx_buf: PtxBuffer,
+    source_clip: str | int,
+    new_name: str,
+    source_offset_samples: int,
+    length_samples: int,
+    *,
+    sync_point_samples: int = 0,
+) -> dict[str, Any]:
+    """Create an unplaced virtual subclip definition in ``0x262A`` derived from *source_clip*."""
+    cleaned = new_name.strip()
+    if not cleaned or "\x00" in cleaned:
+        raise PtxValidationError("Subclip new_name must be non-empty and contain no NUL")
+    for val, lbl in (
+        (source_offset_samples, "source_offset_samples"),
+        (length_samples, "length_samples"),
+        (sync_point_samples, "sync_point_samples"),
+    ):
+        if isinstance(val, bool) or not isinstance(val, int):
+            raise PtxValidationError(f"{lbl} must be an int, got {val!r}")
+    if source_offset_samples < 0 or length_samples <= 0 or not (0 <= sync_point_samples <= length_samples):
+        raise PtxValidationError("Invalid subclip source_offset_samples, length_samples, or sync_point_samples")
+    src_idx = _resolve_clip_definition_index(ptx_buf, source_clip)
+    if any(c.name.lower() == cleaned.lower() for c in ptx_buf.session.clips):
+        raise PtxValidationError(f"Clip name {cleaned!r} already exists in session")
+    clip = ptx_buf.session.clips[src_idx]
+    af = next((a for a in ptx_buf.session.audio_files if a.index == clip.audio_file_index), None)
+    if af is not None and af.length_samples > 0 and source_offset_samples + length_samples > af.length_samples:
+        raise PtxValidationError(
+            f"Subclip range [{source_offset_samples}, {source_offset_samples + length_samples}) exceeds audio length {af.length_samples}"
+        )
+    snapshot = bytes(ptx_buf.data)
+    try:
+        new_idx = _apply_2629_trim(
+            ptx_buf, src_idx, source_offset_samples, sync_point_samples, length_samples,
+            clone=True, new_name=cleaned, is_virtual=True, reset_clip_gain=True,
+        )
+    except BaseException:
+        ptx_buf.replace_data(bytearray(snapshot))
+        raise
+    return {"clip_index": new_idx, "clip_name": cleaned, "source_clip_index": src_idx}
+
+
+def _normalize_keep_regions(
+    regions: Sequence[tuple[int, int]],
+    start_sample: int,
+    end_sample: int,
+    fragment_names: Sequence[str] | None = None,
+) -> list[tuple[int, int, str | None]]:
+    if not regions:
+        raise PtxValidationError("regions must contain at least one (start, end) sample pair")
+    if fragment_names is not None and len(fragment_names) != len(regions):
+        raise PtxValidationError("fragment_names length must match regions length")
+    normalized: list[tuple[int, int, str | None]] = []
+    for idx, pair in enumerate(regions):
+        if len(pair) != 2 or any(isinstance(v, bool) or not isinstance(v, int) for v in pair):
+            raise PtxValidationError(f"Each region must be an (int, int) pair, got {pair!r}")
+        rs, re_ = pair
+        if rs < start_sample or re_ > end_sample or re_ <= rs:
+            raise PtxValidationError(f"Region [{rs}, {re_}) lies outside clip range [{start_sample}, {end_sample})")
+        normalized.append((rs, re_, fragment_names[idx] if fragment_names is not None else None))
+    normalized.sort(key=lambda item: (item[0], item[1]))
+    for (s0, e0, _), (s1, _e1, _) in zip(normalized, normalized[1:]):
+        if s1 < e0:
+            raise PtxValidationError(f"Retained regions overlap: [{s0}, {e0}) and [{s1}, ...)")
+    return normalized
+
+
+def _unique_fragment_name(
+    base: str, index: int, used_lower: set[str], explicit: str | None, *, ch_idx: int = 0, total_ch: int = 1,
+) -> str:
+    if explicit is not None:
+        cleaned = explicit.strip()
+        if not cleaned or "\x00" in cleaned:
+            raise PtxValidationError(f"Invalid fragment name: {explicit!r}")
+        if total_ch == 2 and not cleaned.endswith((".L", ".R")):
+            cleaned = f"{cleaned}.{'L' if ch_idx == 0 else 'R'}"
+        elif total_ch > 2:
+            cleaned = f"{cleaned}.{ch_idx + 1}"
+        if cleaned.lower() in used_lower:
+            raise PtxValidationError(f"Fragment name {cleaned!r} already exists in session")
+        used_lower.add(cleaned.lower())
+        return cleaned
+    cand = f"{base}#{index}"
+    suffix = index
+    while cand.lower() in used_lower:
+        suffix += 1
+        cand = f"{base}#{suffix}"
+    used_lower.add(cand.lower())
+    return cand
+
+
+def _build_trimmed_2629(
+    raw29: bytes,
+    clip: Any,
+    new_src: int,
+    new_sync: int,
+    new_len: int,
+    *,
+    clone: bool,
+    new_name: str | None = None,
+    is_virtual: bool | None = None,
+    reset_clip_gain: bool = False,
+) -> bytes:
+    s28 = find_subchunk_spans(raw29, 0x2628)
+    if not s28:
+        raise PtxCorruptFileError(f"Clip {clip.index} missing 0x2628 core")
+    rel28, b28 = s28[0]
+    new_b28 = _rebuild_2628_dims(
+        b28, new_src, new_sync, new_len, clip.original_timestamp_samples, clip.user_timestamp_samples,
+        new_name=new_name, is_virtual=is_virtual,
+    )
+    b28_ver = struct.unpack_from("<H", b28, 1)[0]
+    if reset_clip_gain:
+        b28_mut = bytearray(new_b28)
+        if b28_ver >= 5 and len(b28_mut) >= 31:
+            struct.pack_into("<i", b28_mut, len(b28_mut) - 22, -1)
+        elif b28_ver == 4 and len(b28_mut) >= 15 and b28_mut[-2:] == b"\x00\x00":
+            struct.pack_into("<i", b28_mut, len(b28_mut) - 6, -1)
+        new_b28 = bytes(b28_mut)
+    ver29 = struct.unpack_from("<H", raw29, 1)[0]
+    tail = raw29[rel28 + len(b28) :]
+    if clone and b28_ver >= 5 and len(new_b28) >= 25 and len(b28) >= 25:
+        old_guid = b28[-16:]
+        new_guid = generate_ptx_uuid()
+        new_b28 = new_b28[:-16] + new_guid
+        if len(tail) >= 39 and tail[23:39] == old_guid:
+            tail = tail[:23] + new_guid + tail[39:]
+    return build_zchunk(0x2629, raw29[9:rel28] + new_b28 + tail, version=ver29)
+
+
+def _rebuild_262a_for_keep_regions(
+    ptx_buf: PtxBuffer,
+    plcs: Sequence[Any],
+    norm_items: Sequence[tuple[int, int, str | None]],
+    start_sample: int,
+    ref_counts: Mapping[int, int],
+    used_lower: set[str],
+) -> tuple[bytes, dict[int, list[tuple[int, int]]]]:
+    c262a = ptx_buf.session.chunk_map.get(0x262A)
+    if c262a is None or len(c262a.raw) < 13:
+        raise PtxCorruptFileError("Missing or truncated 0x262A clips chunk")
+    ver2a = struct.unpack_from("<H", c262a.raw, 1)[0]
+    old_cnt = struct.unpack_from("<I", c262a.raw, 9)[0]
+    spans29 = find_subchunk_spans(c262a.raw, 0x2629)
+    if len(spans29) < old_cnt:
+        raise PtxCorruptFileError("Truncated 0x262A clip entries")
+    clips_raw: list[bytes] = [raw for _, raw in spans29]
+    tail_262a = c262a.raw[spans29[-1][0] + len(spans29[-1][1]) :] if spans29 else c262a.raw[13:]
+    next_id = old_cnt
+    frag_clip_ids: dict[int, list[tuple[int, int]]] = {}
+    for ch_plc in plcs:
+        if not (0 <= ch_plc.clip_index < len(clips_raw)) or not (0 <= ch_plc.clip_index < len(ptx_buf.session.clips)):
+            raise PtxCorruptFileError(f"Clip index {ch_plc.clip_index} out of range in 0x262A")
+        orig_clip = ptx_buf.session.clips[ch_plc.clip_index]
+        orig_raw29 = clips_raw[ch_plc.clip_index]
+        ch_frags: list[tuple[int, int]] = []
+        for r_i, (r_start, r_end, explicit_nm) in enumerate(norm_items):
+            delta, r_len = r_start - start_sample, r_end - r_start
+            new_src = orig_clip.start_sample + delta
+            new_sync = min(r_len, max(0, orig_clip.sync_point_samples - delta)) if orig_clip.sync_point_samples > 0 else 0
+            is_first = r_i == 0
+            clone_clip = (not is_first) or (ref_counts.get(ch_plc.clip_index, 0) > 1)
+            nm: str | None = (
+                None
+                if (is_first and explicit_nm is None)
+                else _unique_fragment_name(
+                    orig_clip.name, r_i + 1, used_lower, explicit_nm, ch_idx=ch_plc.channel, total_ch=len(plcs),
+                )
+            )
+            rebuilt = _build_trimmed_2629(
+                orig_raw29, orig_clip, new_src, new_sync, r_len,
+                clone=clone_clip, new_name=nm, is_virtual=True,
+            )
+            if clone_clip:
+                clips_raw.append(rebuilt)
+                ch_frags.append((next_id, r_start))
+                next_id += 1
+            else:
+                clips_raw[ch_plc.clip_index] = rebuilt
+                ch_frags.append((ch_plc.clip_index, r_start))
+        frag_clip_ids[ch_plc.channel] = ch_frags
+    new_262a = build_zchunk(0x262A, struct.pack("<I", next_id) + b"".join(clips_raw) + tail_262a, version=ver2a)
+    return new_262a, frag_clip_ids
+
+
+def patch_keep_clip_regions_on_buffer(
+    ptx_buf: PtxBuffer,
+    track_ref: TrackRef,
+    start_sample: int,
+    regions: Sequence[tuple[int, int]],
+    *,
+    fragment_names: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Carve a single audio clip placement into sorted non-overlapping retained *regions*."""
+    trk = _resolve_audio_track(ptx_buf, track_ref)
+    plcs = sorted([c for c in trk.clips if c.start_sample == start_sample], key=lambda p: p.channel)
+    if not plcs:
+        raise PtxNotFoundError(f"No clip at sample {start_sample} on track {trk.name!r}")
+    if any(p.is_compound for p in plcs):
+        raise PtxValidationError("Cannot carve regions from a compound clip group; dissolve it first")
+    orig_len = plcs[0].length_samples
+    orig_end = start_sample + orig_len
+    if any(c.start_sample != start_sample and c.start_sample < orig_end and start_sample < c.end_sample for c in trk.clips):
+        raise PtxValidationError("Cannot carve clip regions when another placement overlaps the target clip")
+    norm_items = _normalize_keep_regions(regions, start_sample, orig_end, fragment_names)
+    lane_idxs = _track_lane_indices(ptx_buf, trk)
+    ref_counts = _clip_reference_counts(ptx_buf)
+    plc_meta = {p.channel: (p.flags, p.color_index, p.is_muted, p.is_time_locked, p.is_edit_locked) for p in plcs}
+    used_lower = {c.name.lower() for c in ptx_buf.session.clips}
+    fade_types = {f.index: f.fade_type for f in ptx_buf.session.fades}
+
+    with atomic_ptx_buffer(ptx_buf):
+        new_262a, frag_clip_ids = _rebuild_262a_for_keep_regions(
+            ptx_buf, plcs, norm_items, start_sample, ref_counts, used_lower,
+        )
+        c262a = ptx_buf.session.chunk_map[0x262A]
+        old_end = c262a.offset + 7 + c262a.size
+        delta_2a = len(new_262a) - (old_end - c262a.offset)
+        ptx_buf.data[c262a.offset : old_end] = new_262a
+        if delta_2a != 0:
+            shift_index_0002(ptx_buf.data, old_end, delta_2a)
+        ptx_buf.invalidate()
+        c1054_off, lanes = _require_1054_lanes(ptx_buf, lane_idxs)
+        updates: list[tuple[int, bytes]] = []
+        for ch_i, lidx in enumerate(lane_idxs):
+            entries = [raw for _, raw in find_subchunk_spans(lanes[lidx][1], 0x1050)]
+            kept = [
+                e for e in entries
+                if not (
+                    (not _entry_is_fade(e) and _entry_start_sample(e) == start_sample)
+                    or (_entry_is_fade(e) and _fade_belongs_to_clip(e, _entry_start_sample(e), start_sample, orig_len, fade_types))
+                )
+            ]
+            fl, cidx, muted, tlock, elock = plc_meta.get(ch_i, (3, 0xFFFE, False, False, False))
+            for cid, r_start in frag_clip_ids.get(ch_i, ()):
+                r4f = serialize_placement_104f(
+                    cid, r_start, flags=fl or 3, color_index=cidx,
+                    is_muted=muted, is_time_locked=tlock, is_edit_locked=elock,
+                )
+                kept.append(build_zchunk(0x1050, r4f + b"\x00\x01\x01", version=3))
+            updates.append((lidx, _rebuild_lane_1052(lanes[lidx][1], kept)))
+        _apply_lane_replacements_atomic(ptx_buf, c1054_off, lanes, updates)
+    return {"track": trk.name, "fragment_count": len(norm_items), "regions": [(s, e) for s, e, _ in norm_items]}
+
+
+def patch_split_with_crossfade_on_buffer(
+    ptx_buf: PtxBuffer,
+    track_ref: TrackRef,
+    start_sample: int,
+    split_at_sample: int,
+    total_samples: int,
+    *,
+    pre_samples: int | None = None,
+    crossfade_link: str = "equal_power",
+) -> dict[str, Any]:
+    """Atomically split an audio clip at *split_at_sample* and place a linked crossfade across the splice."""
+    if isinstance(total_samples, bool) or not isinstance(total_samples, int) or total_samples <= 0:
+        raise PtxValidationError(f"Crossfade total_samples must be a positive int, got {total_samples!r}")
+    pre = total_samples // 2 if pre_samples is None else pre_samples
+    if isinstance(pre, bool) or not isinstance(pre, int) or not (0 <= pre <= total_samples):
+        raise PtxValidationError(f"Crossfade pre_samples ({pre!r}) must be in 0..{total_samples}")
+    post = total_samples - pre
+    trk = _resolve_audio_track(ptx_buf, track_ref)
+    plc = next((c for c in trk.clips if c.start_sample == start_sample), None)
+    if plc is None:
+        raise PtxNotFoundError(f"No clip at sample {start_sample} on track {trk.name!r}")
+    if plc.is_compound:
+        raise PtxValidationError("Cannot split a compound clip group directly; dissolve it first")
+    if split_at_sample - pre < start_sample or split_at_sample + post > start_sample + plc.length_samples:
+        raise PtxValidationError(
+            f"Crossfade [{split_at_sample - pre}, {split_at_sample + post}) exceeds clip handles [{start_sample}, {start_sample + plc.length_samples})"
+        )
+    snapshot = bytes(ptx_buf.data)
+    try:
+        split_info = patch_split_clip_on_buffer(ptx_buf, trk.name, start_sample, split_at_sample)
+        fade_info = patch_add_fade_on_buffer(
+            ptx_buf, trk.name, "crossfade", split_at_sample, total_samples,
+            pre_samples=pre, crossfade_link=crossfade_link,
+        )
+    except BaseException:
+        ptx_buf.replace_data(bytearray(snapshot))
+        raise
+    return {
+        "track": trk.name,
+        "split_at_sample": split_at_sample,
+        "right_clip_indices": split_info["right_clip_indices"],
+        "fade_index": fade_info["fade_index"],
+        "total_samples": total_samples,
+        "pre_samples": pre,
+    }

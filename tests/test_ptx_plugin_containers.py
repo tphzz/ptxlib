@@ -7,20 +7,16 @@ import json
 import struct
 import zlib
 
-from ptxlib import (
-    PtxInsert,
-    PtxPluginState,
-    PtxPluginStateChunk,
-    PtxSession,
-    PtxSessionBuilder,
+from ptxlib import PtxInsert, PtxPluginState, PtxPluginStateChunk, PtxSession, PtxSessionBuilder
+from ptxlib.lowlevel import (
     decode_ffbs_payload,
     decode_vc2_xml,
     decode_zip_json,
     extract_insert_state_containers,
     parse_vc2_xml_params,
 )
-from ptxlib.parser_mixer import parse_plugin_state_1038
-from ptxlib.writer_plugins import (
+from ptxlib._parsing.parser_mixer import parse_plugin_state_1038
+from ptxlib._writing.plugins import (
     _aax_state_subchunk,
     _wrap_1038_inner,
     build_protility_1038,

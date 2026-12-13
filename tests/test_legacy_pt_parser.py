@@ -7,15 +7,10 @@ import struct
 
 import pytest
 
-from ptxlib import (
-    TICKS_PER_QUARTER,
-    ZERO_TICKS,
-    PtxSession,
-    PtxUnsupportedTemplateError,
-    decrypt_pt_legacy,
-    decrypt_ptx,
-)
-from ptxlib.models import PTX_MAGIC
+from ptxlib import PtxSession, PtxUnsupportedTemplateError
+from ptxlib.constants import TICKS_PER_QUARTER, ZERO_TICKS
+from ptxlib.lowlevel import decrypt_pt_legacy, decrypt_ptx
+from ptxlib._core.models import PTX_MAGIC
 
 
 def _zchunk(tag: int, body: bytes, *, be: bool, version: int = 1) -> bytes:
