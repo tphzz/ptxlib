@@ -38,10 +38,14 @@ from .bwf_media import (
     clone_protools_wav,
     read_bwf_metadata,
     scan_riff_chunks,
+    write_placeholder_aiff,
+    write_placeholder_wav,
 )
 from .codec import (
     atomic_write_bytes,
     decode_ticks_relative,
+    decode_ticks_signed,
+    decrypt_pt_legacy,
     decrypt_ptx,
     encrypt_ptx,
     format_ptsl_uuid,
@@ -61,6 +65,7 @@ from .diagnostics import (
     PtxSessionDiff,
     diff_ptx_chunks,
     diff_ptx_sessions,
+    generate_missing_audio,
     get_relink_write_status,
     rebuild_directory_0002,
     relink_check,
@@ -86,6 +91,7 @@ from .graph_html import (
     export_routing_html,
 )
 from .models import (
+    AUDIO_4CC_FORMAT_MAP,
     AUDIO_FORMAT_MAP,
     AUDIO_PULL_4_MAP,
     AUDIO_PULL_01_MAP,
@@ -134,6 +140,7 @@ from .models import (
     PtxError,
     PtxFade,
     PtxFadePlacement,
+    PtxGeneratedAudioReport,
     PtxGroup,
     PtxGroupAttributes,
     PtxInsert,
@@ -353,6 +360,7 @@ from .writer_primitives import generate_ptx_uuid
 from .writer_skeleton import create_blank_ptx_bytes
 
 __all__ = [
+    "AUDIO_4CC_FORMAT_MAP",
     "AUDIO_FORMAT_MAP",
     "AUDIO_PULL_01_MAP",
     "AUDIO_PULL_4_MAP",
@@ -424,6 +432,7 @@ __all__ = [
     "PtxFade",
     "PtxFadePlacement",
     "PtxFolderNode",
+    "PtxGeneratedAudioReport",
     "PtxGroup",
     "PtxGroupAttributes",
     "PtxInsert",
@@ -528,8 +537,10 @@ __all__ = [
     "decode_plugin_automation_value",
     "decode_plugin_insert",
     "decode_ticks_relative",
+    "decode_ticks_signed",
     "decode_vc2_xml",
     "decode_zip_json",
+    "decrypt_pt_legacy",
     "decrypt_ptx",
     "default_aax_cache_dirs",
     "default_aax_plugin_dirs",
@@ -551,6 +562,7 @@ __all__ = [
     "format_pull_rate",
     "format_rfc_uuid",
     "format_timecode",
+    "generate_missing_audio",
     "generate_ptx_uuid",
     "get_relink_write_status",
     "group_id_to_label",
@@ -638,4 +650,6 @@ __all__ = [
     "vcas_for_track",
     "verify_directory_0002",
     "write_offline_ptx_session",
+    "write_placeholder_aiff",
+    "write_placeholder_wav",
 ]

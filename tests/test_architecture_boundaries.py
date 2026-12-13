@@ -18,7 +18,7 @@ LAYER_RANK: dict[str, int] = {
     "trim_codecs": 1, "plugin_trim_reader": 1, "aax_catalog": 1, "tfx_presets": 1,
     "plugin_controls": 1, "_graph_html_template": 1,
     "timeline": 2, "arrangement": 2, "queries": 2, "graph_export": 2, "graph_html": 2,
-    "plugin_decoders": 2, "parser_mixer": 2, "parser_timeline": 2, "parser": 2,
+    "plugin_decoders": 2, "parser_mixer": 2, "parser_timeline": 2, "legacy_parser": 2, "parser": 2,
     "writer_timing": 2, "writer_skeleton": 2, "writer_chunks": 2, "writer_blueprints": 2,
     "writer_index": 2, "writer_plugins": 2, "writer_midi": 2, "writer_specs": 2,
     "writer_media_mutations": 2, "writer_track_mutations": 2,

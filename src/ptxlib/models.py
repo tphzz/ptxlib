@@ -80,8 +80,21 @@ AUTOMATION_MODE_MAP: dict[int, str] = {
 }
 
 AUDIO_FORMAT_MAP: dict[int, str] = {
+    1: "SD2",
     3: "WAV",
     4: "AIFF",
+    17: "MXF",
+}
+
+AUDIO_4CC_FORMAT_MAP: dict[str, str] = {
+    "WAVE": "WAV",
+    "EVAW": "WAV",
+    "AIFF": "AIFF",
+    "FFIA": "AIFF",
+    "MXFf": "MXF",
+    "fFXM": "MXF",
+    "Sd2f": "SD2",
+    "f2dS": "SD2",
 }
 
 AUDIO_PULL_01_MAP: dict[int, str] = {
@@ -389,6 +402,9 @@ class PtxSessionInfo:
     conductor_enabled: bool | None = None
     active_window: str = ""
     edit_scroll_y: int | None = None
+    is_legacy: bool = False
+    is_big_endian: bool = False
+    legacy_major_version: int | None = None
 
 
 @dataclass
@@ -927,6 +943,8 @@ class PtxFadePlacement:
     pre_samples: int = 0
     total_samples: int = 0
     flags: int = 0
+    is_ticks: bool = False
+    start_ticks: int | None = None
 
 
 @dataclass
@@ -964,6 +982,8 @@ class PtxCompoundClip:
     length_samples: int = 0
     members: list[PtxCompoundClipMember] = field(default_factory=list)
     member_playlist_index: int | None = None
+    midi_members: list[PtxCompoundClipMember] = field(default_factory=list)
+    member_midi_playlist_index: int | None = None
 
 
 @dataclass
@@ -1022,6 +1042,8 @@ class PtxClipPlacement:
     ara_plugin_name: str = ""
     ara_modification_uuid: str = ""
     clip_loop: PtxClipLoop | None = None
+    is_ticks: bool = False
+    start_ticks: int | None = None
 
 
 @dataclass
@@ -1135,6 +1157,7 @@ class PtxMidiPlacement:
     start_seconds: float | None = None
     duration_seconds: float | None = None
     clip_loop: PtxClipLoop | None = None
+    is_compound: bool = False
 
 
 @dataclass
@@ -1555,6 +1578,17 @@ class PtxRelinkWriteStatus:
     track_name: str = ""
     clip_index: int | None = None
     audio_file_index: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PtxGeneratedAudioReport:
+    """Structured report returned by :func:`generate_missing_audio`."""
+
+    output_dir: Path
+    created_files: tuple[Path, ...] = ()
+    skipped_existing: tuple[str, ...] = ()
+    skipped_unsupported: tuple[str, ...] = ()
+    dry_run: bool = False
 
 
 @dataclass(frozen=True)

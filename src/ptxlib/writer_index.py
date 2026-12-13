@@ -711,6 +711,8 @@ _DIR_FIXED_PATHS: tuple[tuple[int, ...], ...] = (
     (0x2428, 0x1054, 0x4828),
     (0x242E, 0x1058),
     (0x2430, 0x1055),
+    (0x2587, 0x2551, 0x2586, 0x2583, 0x2581, 0x2056),
+    (0x2587, 0x2551, 0x2586, 0x2583, 0x2581, 0x2066),
     (0x2587, 0x2551, 0x258B, 0x2501),
     (0x2587, 0x2551, 0x258B, 0x2553, 0x2583, 0x2581, 0x2056),
     (0x2587, 0x2551, 0x258B, 0x2553, 0x2583, 0x2581, 0x2066),
@@ -817,6 +819,25 @@ def _collect_2624_entries(node: PtxChunk, out: list[PtxIndexEntry]) -> None:
                 ))
 
 
+def _collect_1040_entries(node: PtxChunk, out: list[PtxIndexEntry]) -> None:
+    c41s = [k for k in node.children if k.tag == 0x1041]
+    c42_offs = tuple(
+        c42.offset
+        for c41 in c41s
+        for c42 in c41.children
+        if c42.tag == 0x1042
+    )
+    if c41s and c42_offs:
+        out.append(PtxIndexEntry(
+            [
+                PtxIndexPathStep(0x1040, -1, _meta5(0, 0)),
+                PtxIndexPathStep(0x1041, node.offset, _meta5(0, 0)),
+                PtxIndexPathStep(0x1042, c41s[-1].offset, _meta5(0, 0)),
+            ],
+            [PtxIndexOccurrence(1, c42_offs)],
+        ))
+
+
 def build_index_0002_from_scratch(decrypted_buf: bytes | bytearray) -> PtxIndex0002:
     """Build a complete deterministic ``0x0002`` offset index directly from the chunk tree (zero donor needed)."""
     tree = parse_chunk_tree(bytes(decrypted_buf))
@@ -864,6 +885,8 @@ def build_index_0002_from_scratch(decrypted_buf: bytes | bytearray) -> PtxIndex0
                 occs.extend(_occ(k.offset) for k in cur.children if k.tag == lct)
             entries.append(PtxIndexEntry(steps, occs))
 
+    if (n1040 := by_tag.get(0x1040)) is not None:
+        _collect_1040_entries(n1040, entries)
     if (n2519 := by_tag.get(0x2519)) is not None:
         _collect_2519_entries(n2519, entries)
     if (n2624 := by_tag.get(0x2624)) is not None:

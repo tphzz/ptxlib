@@ -11,6 +11,7 @@ from pathlib import Path
 import struct
 from typing import Any
 
+from .bwf_media import write_placeholder_aiff, write_placeholder_wav
 from .codec import (
     decrypt_ptx,
     encrypt_ptx,
@@ -26,10 +27,12 @@ from .models import (
     PtxChunkDiff,
     PtxCorruptFileError,
     PtxDirectoryCheckResult,
+    PtxGeneratedAudioReport,
     PtxRelinkIssue,
     PtxRelinkReport,
     PtxRelinkWriteStatus as PtxRelinkWriteStatus,
     PtxSessionDiff,
+    PtxValidationError,
 )
 from .parser import PtxSession
 from .patch_media import get_relink_write_status as get_relink_write_status
@@ -163,6 +166,89 @@ def relink_check(
         checked_files=len(sess.audio_files),
         matched_files=matched,
         issues=tuple(issues),
+    )
+
+
+def _resolve_placeholder_target_dir(sess: PtxSession, output_dir: str | Path | None) -> Path:
+    if output_dir is not None:
+        target_dir = Path(output_dir)
+    elif sess.info.file_path:
+        target_dir = Path(sess.info.file_path).parent / "Audio Files"
+    else:
+        raise PtxValidationError("output_dir is required for in-memory sessions without file_path")
+    if is_unsafe_local_path(target_dir):
+        raise PtxValidationError(f"Refusing unsafe or network output directory: {target_dir}")
+    return target_dir
+
+
+def generate_missing_audio(
+    session_or_path: PtxSession | str | Path,
+    output_dir: str | Path | None = None,
+    *,
+    search_dirs: Sequence[str | Path] = (),
+    mode: str = "silence",
+    frequency_hz: float = 1000.0,
+    gain_db: float = -18.0,
+    dry_run: bool = False,
+    overwrite: bool = False,
+    allow_legacy: bool = False,
+) -> PtxGeneratedAudioReport:
+    """Synthesize placeholder WAV/AIFF files for missing audio referenced by a session."""
+    sess = (
+        session_or_path
+        if isinstance(session_or_path, PtxSession)
+        else PtxSession.open(session_or_path, allow_legacy=allow_legacy)
+    )
+    target_dir = _resolve_placeholder_target_dir(sess, output_dir)
+    report = relink_check(sess, target_dir, search_dirs=search_dirs)
+    max_clip_end: dict[int, int] = defaultdict(int)
+    for clip in sess.clips:
+        if clip.audio_file_index is not None:
+            end_s = clip.start_sample + clip.length_samples
+            if end_s > max_clip_end[clip.audio_file_index]:
+                max_clip_end[clip.audio_file_index] = end_s
+
+    created: list[Path] = []
+    skipped_existing: list[str] = []
+    skipped_unsupported: list[str] = []
+    for af in sess.audio_files:
+        if not is_safe_basename(af.filename):
+            skipped_unsupported.append(af.filename)
+            continue
+        ext = Path(af.filename).suffix.lower()
+        if ext not in (".wav", ".bwf", ".aif", ".aiff"):
+            skipped_unsupported.append(af.filename)
+            continue
+        dest = target_dir / af.filename
+        if not overwrite and (af.filename in report.matched_files or dest.is_file()):
+            skipped_existing.append(af.filename)
+            continue
+        sr = af.sample_rate or sess.info.sample_rate or 48000
+        ch = af.channels or 1
+        bd = af.bit_depth or sess.info.bit_depth or 24
+        frames = max(af.length_samples, max_clip_end.get(af.index, 0))
+        if frames <= 0:
+            frames = sr
+        if not dry_run:
+            if ext in (".wav", ".bwf"):
+                wav_bd = bd if bd in (16, 24, 32) else 24
+                write_placeholder_wav(
+                    dest, sample_rate=sr, channels=ch, bit_depth=wav_bd, frames=frames,
+                    mode=mode, frequency_hz=frequency_hz, gain_db=gain_db, stem=Path(af.filename).stem,
+                )
+            else:
+                aif_bd = bd if bd in (16, 24) else 24
+                write_placeholder_aiff(
+                    dest, sample_rate=sr, channels=ch, bit_depth=aif_bd, frames=frames,
+                    mode=mode, frequency_hz=frequency_hz, gain_db=gain_db,
+                )
+        created.append(dest)
+    return PtxGeneratedAudioReport(
+        output_dir=target_dir,
+        created_files=tuple(created),
+        skipped_existing=tuple(skipped_existing),
+        skipped_unsupported=tuple(skipped_unsupported),
+        dry_run=dry_run,
     )
 
 

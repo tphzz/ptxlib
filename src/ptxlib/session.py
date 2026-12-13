@@ -9,6 +9,7 @@ from typing import cast
 from ._document import PtxBuffer as _BasePtxBuffer
 from .aax_catalog import AaxPluginCatalog
 from .diagnostics import (
+    generate_missing_audio as _generate_missing_audio,
     get_relink_write_status as _get_relink_write_status,
     relink_check as _relink_check,
 )
@@ -24,7 +25,7 @@ from .graph_html import (
     RoutingHtmlView,
     export_routing_html as _export_routing_html,
 )
-from .models import PtxRelinkReport, PtxRelinkWriteStatus, TrackRef
+from .models import PtxGeneratedAudioReport, PtxRelinkReport, PtxRelinkWriteStatus, PtxUnsupportedTemplateError, TrackRef
 from .parser import PtxSession as _BasePtxSession
 from .patch_builder import PatchSummary, PtxPatchBuilder as _BasePtxPatchBuilder
 from .tfx_presets import AaxPresetLibrary
@@ -41,6 +42,10 @@ class PtxSession(_BasePtxSession):
         preset_library: AaxPresetLibrary | None = None,
     ) -> PtxSessionEditor:
         """Return a transactional :class:`PtxSessionEditor` for surgical edits on this session."""
+        if self.info.is_legacy:
+            raise PtxUnsupportedTemplateError(
+                "Legacy Pro Tools v5-v9 sessions are read-only; editing requires a v10+ .ptx/.ptxt session"
+            )
         return PtxSessionEditor(
             self, save_to=save_to, catalog=catalog, preset_library=preset_library,
         )
@@ -69,6 +74,29 @@ class PtxSession(_BasePtxSession):
     ) -> PtxRelinkWriteStatus:
         """Run read-only preflight verifying whether the clip placement can be safely relinked."""
         return _get_relink_write_status(self, track, start_sample, clip_name=clip_name)
+
+    def generate_missing_audio(
+        self,
+        output_dir: str | Path | None = None,
+        *,
+        search_dirs: Sequence[str | Path] = (),
+        mode: str = "silence",
+        frequency_hz: float = 1000.0,
+        gain_db: float = -18.0,
+        dry_run: bool = False,
+        overwrite: bool = False,
+    ) -> PtxGeneratedAudioReport:
+        """Synthesize placeholder WAV/AIFF audio files for missing session media."""
+        return _generate_missing_audio(
+            self,
+            output_dir,
+            search_dirs=search_dirs,
+            mode=mode,
+            frequency_hz=frequency_hz,
+            gain_db=gain_db,
+            dry_run=dry_run,
+            overwrite=overwrite,
+        )
 
     def routing_graph(
         self,

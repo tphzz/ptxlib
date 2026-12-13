@@ -13,8 +13,8 @@ import re
 from typing import Any
 
 from ._document import UNSET as _UNSET
-from .codec import atomic_write_bytes, read_file_bounded
-from .diagnostics import diff_ptx_chunks, verify_directory_0002
+from .codec import atomic_write_bytes, decrypt_pt_legacy, decrypt_ptx, read_file_bounded
+from .diagnostics import diff_ptx_chunks, generate_missing_audio, verify_directory_0002
 from .editor import TrackEditor
 from .graph_export import (
     _filter_graph_focus,
@@ -477,6 +477,49 @@ def _cmd_patch(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_decrypt(args: argparse.Namespace) -> int:
+    src: Path = args.ptx_path
+    dst: Path = args.out
+    if dst.resolve() == src.resolve():
+        raise ValueError(f"Refusing to overwrite source session in place: {src}")
+    raw = read_file_bounded(src, label=".ptx file")
+    if args.legacy:
+        dec, _delta, _be = decrypt_pt_legacy(raw)
+    else:
+        dec, _delta = decrypt_ptx(raw)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_bytes(dst, dec)
+    print(f"Wrote decrypted session ({len(dec)} bytes) to: {dst}")
+    return 0
+
+
+def _cmd_gen_missing(args: argparse.Namespace) -> int:
+    rep = generate_missing_audio(
+        args.ptx_path,
+        args.out_dir,
+        mode=args.mode,
+        frequency_hz=args.freq,
+        gain_db=args.gain_db,
+        dry_run=args.dry_run,
+        overwrite=args.overwrite,
+        allow_legacy=args.legacy,
+    )
+    payload = {
+        "output_dir": str(rep.output_dir),
+        "created_files": [str(p) for p in rep.created_files],
+        "skipped_existing": list(rep.skipped_existing),
+        "skipped_unsupported": list(rep.skipped_unsupported),
+        "dry_run": rep.dry_run,
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+        return 0
+    action = "Would create" if rep.dry_run else "Created"
+    print(f"{action} {len(rep.created_files)} placeholder audio file(s) in: {rep.output_dir}")
+    print(f"  Skipped existing: {len(rep.skipped_existing)} | Skipped unsupported: {len(rep.skipped_unsupported)}")
+    return 0
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="ptxlib", description="Inspect, graph, diff, and safely patch Pro Tools .ptx/.ptxt files.")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -519,6 +562,24 @@ def _build_parser() -> argparse.ArgumentParser:
     p_patch.add_argument("--out", type=Path, default=None)
     p_patch.add_argument("--overwrite-derived", action="store_true")
     p_patch.set_defaults(func=_cmd_patch)
+
+    p_dec = sub.add_parser("decrypt", help="Decrypt a Pro Tools session binary into a new output file.")
+    p_dec.add_argument("ptx_path", type=Path)
+    p_dec.add_argument("-o", "--out", type=Path, required=True)
+    p_dec.add_argument("--legacy", action="store_true", help="Allow legacy PT v5-v9 (.pts/.pt5/.ptf) & big-endian files.")
+    p_dec.set_defaults(func=_cmd_decrypt)
+
+    p_gen = sub.add_parser("gen-missing", help="Synthesize placeholder WAV/AIFF files for missing session audio.")
+    p_gen.add_argument("ptx_path", type=Path)
+    p_gen.add_argument("--out-dir", type=Path, default=None)
+    p_gen.add_argument("--mode", choices=("silence", "sine"), default="silence")
+    p_gen.add_argument("--freq", type=float, default=1000.0)
+    p_gen.add_argument("--gain-db", type=float, default=-18.0)
+    p_gen.add_argument("--dry-run", action="store_true")
+    p_gen.add_argument("--overwrite", action="store_true")
+    p_gen.add_argument("--legacy", action="store_true")
+    p_gen.add_argument("--json", action="store_true")
+    p_gen.set_defaults(func=_cmd_gen_missing)
     return parser
 
 

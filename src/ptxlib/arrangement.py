@@ -12,11 +12,15 @@ from .models import (
     PtxCompoundClip,
     PtxFade,
     PtxFadePlacement,
+    PtxMidiChunk,
+    PtxMidiClip,
     PtxMidiControlEvent,
     PtxMidiControlLane,
     PtxMidiNote,
     PtxSessionLike,
+    PtxTimeConverter,
     PtxTrack,
+    PtxValidationError,
     PtxWarpMarker,
 )
 
@@ -303,6 +307,41 @@ def _trim_channel_overlaps(events: list[ResolvedAudioEvent], session: PtxSession
     return result
 
 
+def _rescale_sample(val: int, src_sr: int, dst_sr: int) -> int:
+    if val <= 0:
+        return 0
+    return (val * dst_sr * 2 + src_sr) // (2 * src_sr)
+
+
+def _rescale_fade(fade: PtxFade | None, src_sr: int, dst_sr: int) -> PtxFade | None:
+    if fade is None:
+        return None
+    return replace(
+        fade,
+        pre_samples=_rescale_sample(fade.pre_samples, src_sr, dst_sr),
+        total_samples=_rescale_sample(fade.total_samples, src_sr, dst_sr),
+    )
+
+
+def _rescale_audio_event(ev: ResolvedAudioEvent, src_sr: int, dst_sr: int) -> ResolvedAudioEvent:
+    new_start = _rescale_sample(ev.start_sample, src_sr, dst_sr)
+    new_len = _rescale_sample(ev.length_samples, src_sr, dst_sr)
+    new_off = _rescale_sample(ev.source_offset_samples, src_sr, dst_sr)
+    new_sync = _rescale_sample(ev.sync_point_samples, src_sr, dst_sr)
+    return replace(
+        ev,
+        start_sample=new_start,
+        length_samples=new_len,
+        end_sample=new_start + new_len,
+        start_seconds=round(new_start / float(dst_sr), 6),
+        duration_seconds=round(new_len / float(dst_sr), 6),
+        source_offset_samples=new_off,
+        sync_point_samples=new_sync,
+        fade_in=_rescale_fade(ev.fade_in, src_sr, dst_sr),
+        fade_out=_rescale_fade(ev.fade_out, src_sr, dst_sr),
+    )
+
+
 def resolve_audio_events(
     session: PtxSessionLike,
     track_or_name: PtxTrack | str,
@@ -313,8 +352,15 @@ def resolve_audio_events(
     trim_overlaps: bool = False,
     include_muted: bool = True,
     max_loop_expansions: int = 1024,
+    target_sample_rate: int | None = None,
 ) -> list[ResolvedAudioEvent]:
     """Join placements, clips, files, fades, clip gain, and compound clips for one track."""
+    if target_sample_rate is not None and (
+        isinstance(target_sample_rate, bool)
+        or not isinstance(target_sample_rate, int)
+        or target_sample_rate <= 0
+    ):
+        raise PtxValidationError(f"target_sample_rate must be a positive int, got {target_sample_rate!r}")
     track = _resolve_track(session, track_or_name)
     if track is None:
         return []
@@ -362,8 +408,51 @@ def resolve_audio_events(
         events = _attach_channel_fades(events, fade_placements, {f.index: f for f in session.fades})
     if trim_overlaps:
         events = _trim_channel_overlaps(events, session)
+    src_sr = session.info.sample_rate
+    if target_sample_rate is not None and src_sr > 0 and target_sample_rate != src_sr:
+        events = [_rescale_audio_event(ev, src_sr, target_sample_rate) for ev in events]
     events.sort(key=lambda e: (e.channel, e.start_sample))
     return events
+
+
+def _build_resolved_midi_event(
+    track_name: str,
+    start_tick: int,
+    mclip: PtxMidiClip | None,
+    chunk: PtxMidiChunk | None,
+    *,
+    fallback_name: str,
+    fallback_len: int,
+    is_muted: bool,
+    absolute_ticks: bool,
+    tl: PtxTimeConverter,
+) -> ResolvedMidiEvent:
+    rstart = mclip.start_tick if mclip else 0
+    rlen = mclip.length_ticks if mclip else fallback_len
+    rend = rstart + rlen
+    base_shift = start_tick if absolute_ticks else 0
+    notes: list[PtxMidiNote] = []
+    lanes: list[PtxMidiControlLane] = []
+    if chunk is not None:
+        for nt in chunk.notes:
+            if rstart <= nt.tick < rend:
+                dur = min(nt.duration_ticks, rend - nt.tick)
+                notes.append(PtxMidiNote(max(0, base_shift + (nt.tick - rstart)), nt.pitch, dur, nt.velocity))
+        for lane in chunk.control_lanes:
+            evs = [
+                PtxMidiControlEvent(max(0, base_shift + (ev.tick - rstart)), ev.value)
+                for ev in lane.events
+                if rstart <= ev.tick < rend
+            ]
+            if evs:
+                lanes.append(PtxMidiControlLane(lane.lane_type_code, lane.lane_type, lane.controller_number, evs))
+    t0 = tl.ticks_to_seconds(start_tick)
+    t1 = tl.ticks_to_seconds(start_tick + rlen) if rlen > 0 else t0
+    return ResolvedMidiEvent(
+        track_name, mclip.name if mclip else fallback_name, start_tick, rlen,
+        round(t0, 6), round(max(0.0, t1 - t0), 6), is_muted,
+        tuple(notes), tuple(lanes),
+    )
 
 
 def resolve_midi_events(
@@ -372,48 +461,47 @@ def resolve_midi_events(
     *,
     absolute_ticks: bool = True,
     include_muted: bool = True,
+    expand_compounds: bool = True,
+    max_loop_expansions: int = 1024,
 ) -> list[ResolvedMidiEvent]:
-    """Join MIDI placements, MIDI clips, and MIDI chunks with clipped notes and controllers."""
+    """Join MIDI placements, MIDI clips, compound MIDI clips, and MIDI chunks with clipped notes/CCs."""
     track = _resolve_track(session, track_or_name)
     if track is None:
         return []
     clips_by_idx = {c.index: c for c in session.midi_clips}
     chunks_by_idx = {c.index: c for c in session.midi_chunks}
+    comps_by_idx = {cp.index: cp for cp in session.compound_clips}
     tl = session.timeline
+    loop_cap = max(1, int(max_loop_expansions))
     out: list[ResolvedMidiEvent] = []
     for mpl in track.midi_clips:
+        if mpl.is_compound and expand_compounds and mpl.clip_index in comps_by_idx:
+            comp = comps_by_idx[mpl.clip_index]
+            stride = comp.length_samples or mpl.length_ticks
+            raw_loops = mpl.clip_loop.count if (mpl.clip_loop and mpl.clip_loop.count > 0) else 1
+            loops = 1 if (raw_loops >= 0xFFFF_0000 or stride <= 0) else min(raw_loops, loop_cap)
+            comp_off = comp.offset_samples if comp.offset_samples < 500_000_000_000 else max(0, comp.offset_samples - 1_000_000_000_000)
+            for loop_i in range(loops):
+                for mem in comp.midi_members:
+                    ev_muted = mpl.is_muted or mem.is_muted
+                    if not include_muted and ev_muted:
+                        continue
+                    mc = clips_by_idx.get(mem.clip_index)
+                    ch = chunks_by_idx.get(mc.chunk_index) if mc else None
+                    pos = max(0, mpl.start_tick + loop_i * stride + (mem.start_sample - comp_off))
+                    out.append(_build_resolved_midi_event(
+                        track.name, pos, mc, ch, fallback_name=f"midi_clip_{mem.clip_index}",
+                        fallback_len=0, is_muted=ev_muted, absolute_ticks=absolute_ticks, tl=tl,
+                    ))
+            continue
         if not include_muted and mpl.is_muted:
             continue
-        mclip = clips_by_idx.get(mpl.clip_index)
+        mclip = None if mpl.is_compound else clips_by_idx.get(mpl.clip_index)
         chunk = chunks_by_idx.get(mclip.chunk_index) if mclip else None
-        rstart = mclip.start_tick if mclip else 0
-        rlen = mclip.length_ticks if mclip else mpl.length_ticks
-        rend = rstart + rlen
-        base_shift = mpl.start_tick if absolute_ticks else 0
-        notes: list[PtxMidiNote] = []
-        lanes: list[PtxMidiControlLane] = []
-        if chunk is not None:
-            for nt in chunk.notes:
-                if rstart <= nt.tick < rend:
-                    dur = min(nt.duration_ticks, rend - nt.tick)
-                    notes.append(PtxMidiNote(base_shift + (nt.tick - rstart), nt.pitch, dur, nt.velocity))
-            for lane in chunk.control_lanes:
-                evs = [
-                    PtxMidiControlEvent(base_shift + (ev.tick - rstart), ev.value)
-                    for ev in lane.events
-                    if rstart <= ev.tick < rend
-                ]
-                if evs:
-                    lanes.append(PtxMidiControlLane(lane.lane_type_code, lane.lane_type, lane.controller_number, evs))
-        t0 = tl.ticks_to_seconds(mpl.start_tick)
-        t1 = tl.ticks_to_seconds(mpl.start_tick + rlen) if rlen > 0 else t0
-        out.append(
-            ResolvedMidiEvent(
-                track.name, mpl.clip_name, mpl.start_tick, rlen,
-                round(t0, 6), round(max(0.0, t1 - t0), 6), mpl.is_muted,
-                tuple(notes), tuple(lanes),
-            )
-        )
+        out.append(_build_resolved_midi_event(
+            track.name, mpl.start_tick, mclip, chunk, fallback_name=mpl.clip_name,
+            fallback_len=mpl.length_ticks, is_muted=mpl.is_muted, absolute_ticks=absolute_ticks, tl=tl,
+        ))
     out.sort(key=lambda e: e.start_tick)
     return out
 

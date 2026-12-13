@@ -21,6 +21,7 @@ from .arrangement import (
 )
 from .codec import (
     decode_slot_mask,
+    decrypt_pt_legacy,
     decrypt_ptx,
     find_2589_trailer_offset,
     find_subchunks,
@@ -33,6 +34,7 @@ from .codec import (
     read_lp_str,
     split_202b as split_202b,
 )
+from .legacy_parser import parse_legacy_chunk_tree, populate_legacy_session
 from .models import (
     AUDIO_FORMAT_MAP,
     GROUP_TYPE_MAP,
@@ -248,11 +250,26 @@ def _parse_ptx_paths_2067(raw: bytes) -> tuple[str, list[str]]:
 class PtxSession:
     """General-purpose decoded Pro Tools ``.ptx`` or ``.ptxt`` session (v10+)."""
 
-    def __init__(self, decrypted: bytes, xor_delta: int = 0, file_path: str | None = None, *, k0: int = 0):
+    def __init__(
+        self,
+        decrypted: bytes,
+        xor_delta: int = 0,
+        file_path: str | None = None,
+        *,
+        k0: int = 0,
+        is_legacy: bool = False,
+        is_big_endian: bool = False,
+    ):
         self.decrypted = decrypted
         self._k0 = k0
-        self.info = PtxSessionInfo(file_path=file_path, xor_delta=xor_delta, file_size=len(decrypted))
-        self.chunks: list[PtxChunk] = iter_top_chunks(decrypted)
+        self.info = PtxSessionInfo(
+            file_path=file_path,
+            xor_delta=xor_delta,
+            file_size=len(decrypted),
+            is_legacy=is_legacy,
+            is_big_endian=is_big_endian,
+        )
+        self.chunks: list[PtxChunk] = [] if is_legacy else iter_top_chunks(decrypted)
         self.chunk_map: dict[int, PtxChunk] = {c.tag: c for c in self.chunks}
         self.warnings: list[str] = []
         self.tempo_events: list[PtxTempoEvent] = []
@@ -289,24 +306,29 @@ class PtxSession:
         self._sp2603_by_name: dict[str, PtxSignalPath] = {}
         self._tracks_missing_tail_active: set[str] = set()
         self._timeline: PtxTimeline | None = None
-        self._parse_all()
+        if is_legacy:
+            populate_legacy_session(self, decrypted, is_big_endian)
+        else:
+            self._parse_all()
 
     @classmethod
-    def open(cls, path: str | Path) -> Self:
+    def open(cls, path: str | Path, *, allow_legacy: bool = False) -> Self:
         """Ergonomic alias for :meth:`from_file`."""
-        return cls.from_file(path)
+        return cls.from_file(path, allow_legacy=allow_legacy)
 
     @classmethod
-    def from_file(cls, path: str | Path) -> Self:
+    def from_file(cls, path: str | Path, *, allow_legacy: bool = False) -> Self:
         raw = read_file_bounded(path, label=".ptx file")
-        dec, delta = decrypt_ptx(raw)
-        k0 = (raw[0x14] ^ 0x5A) if len(raw) > 0x14 else 0
-        return cls(dec, xor_delta=delta, file_path=os.path.abspath(str(path)), k0=k0)
+        return cls.from_bytes(raw, file_path=os.path.abspath(str(path)), allow_legacy=allow_legacy)
 
     @classmethod
-    def from_bytes(cls, raw: bytes, file_path: str | None = None) -> Self:
-        dec, delta = decrypt_ptx(raw)
+    def from_bytes(cls, raw: bytes, file_path: str | None = None, *, allow_legacy: bool = False) -> Self:
         k0 = (raw[0x14] ^ 0x5A) if len(raw) > 0x14 else 0
+        if allow_legacy:
+            dec, delta, is_be = decrypt_pt_legacy(raw)
+            is_leg = is_be or (len(raw) > 0x12 and raw[0x12] == 0x01)
+            return cls(dec, xor_delta=delta, file_path=file_path, k0=k0, is_legacy=is_leg, is_big_endian=is_be)
+        dec, delta = decrypt_ptx(raw)
         return cls(dec, xor_delta=delta, file_path=file_path, k0=k0)
 
     def __repr__(self) -> str:
@@ -368,6 +390,8 @@ class PtxSession:
 
     def chunk_tree(self) -> list[PtxChunk]:
         """Return a recursively parsed nested Z-chunk tree for low-level inspection."""
+        if self.info.is_legacy:
+            return parse_legacy_chunk_tree(self.decrypted, self.info.is_big_endian)
         return parse_chunk_tree(self.decrypted)
 
     def ticks_to_seconds(self, tick: int) -> float:
@@ -383,11 +407,13 @@ class PtxSession:
         attach_fades: bool = True,
         trim_overlaps: bool = False,
         include_muted: bool = True,
+        target_sample_rate: int | None = None,
     ) -> list[ResolvedAudioEvent]:
         """Join placements, clips, files, fades, clip gain, and compound clips for one track."""
         return resolve_audio_events(
             self, track_or_name, playlist=playlist, expand_compounds=expand_compounds,
             attach_fades=attach_fades, trim_overlaps=trim_overlaps, include_muted=include_muted,
+            target_sample_rate=target_sample_rate,
         )
 
     def resolve_midi_events(
@@ -396,10 +422,17 @@ class PtxSession:
         *,
         absolute_ticks: bool = True,
         include_muted: bool = True,
+        expand_compounds: bool = True,
+        max_loop_expansions: int = 1024,
     ) -> list[ResolvedMidiEvent]:
         """Join MIDI placements, clips, and chunks with clipped notes and control lanes."""
         return resolve_midi_events(
-            self, track_or_name, absolute_ticks=absolute_ticks, include_muted=include_muted,
+            self,
+            track_or_name,
+            absolute_ticks=absolute_ticks,
+            include_muted=include_muted,
+            expand_compounds=expand_compounds,
+            max_loop_expansions=max_loop_expansions,
         )
 
     def resolve_video_events(self, track_or_name: PtxTrack | str) -> list[ResolvedVideoEvent]:
@@ -1095,15 +1128,21 @@ class PtxSession:
     def _parse_compound_clips(self) -> None:
         c262c = self.chunk_map.get(0x262C)
         c2428 = self.chunk_map.get(0x2428)
-        if c262c or c2428:
+        c242e = self.chunk_map.get(0x242E)
+        if c262c or c2428 or c242e:
             self.compound_clips = parse_compound_clips(
-                c262c.raw if c262c else None, c2428.raw if c2428 else None,
+                c262c.raw if c262c else None,
+                c2428.raw if c2428 else None,
+                c242e.raw if c242e else None,
             )
 
     def _parse_playlists_and_placements(self) -> None:
         c1054 = self.chunk_map.get(0x1054)
         lanes = (
-            parse_timeline_lanes_1054(c1054.raw, self.clips, self.fades, self.compound_clips, self.info.sample_rate)
+            parse_timeline_lanes_1054(
+                c1054.raw, self.clips, self.fades, self.compound_clips, self.info.sample_rate,
+                tempo_events=self.tempo_events, default_bpm=self.info.tempo_bpm or 120.0,
+            )
             if c1054
             else []
         )
@@ -1123,6 +1162,7 @@ class PtxSession:
             c1058.raw if c1058 else None,
             self.tempo_events,
             self.info.tempo_bpm or 120.0,
+            compound_clips=self.compound_clips,
         )
         for trk in self.tracks:
             if trk.track_type in ("Midi", "Instrument") and trk.name in self.midi_playlists:

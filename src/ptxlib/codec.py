@@ -73,9 +73,21 @@ def lookup_pt_color_rgb(color_index: int) -> tuple[int, int, int] | None:
     return PT12_COLOR_PALETTE.get(color_index)
 
 
+def decode_ticks_signed(raw_ticks: int, *, zero_origin: int = ZERO_TICKS) -> int:
+    """Convert an unsigned Pro Tools tick timestamp into a signed offset relative to *zero_origin*.
+
+    Timestamps within the upper half around *zero_origin* (including negative pre-roll slightly below
+    ``ZERO_TICKS``) return ``raw_ticks - zero_origin``; small already-relative ticks return unchanged.
+    """
+    val = int(raw_ticks)
+    if zero_origin > 0 and val >= zero_origin // 2:
+        return val - zero_origin
+    return val
+
+
 def decode_ticks_relative(raw_ticks: int) -> int:
-    """Convert an unsigned Pro Tools tick timestamp into ticks relative to ``ZERO_TICKS``."""
-    return max(0, int(raw_ticks) - ZERO_TICKS) if raw_ticks >= ZERO_TICKS else int(raw_ticks)
+    """Convert an unsigned Pro Tools tick timestamp into non-negative ticks relative to ``ZERO_TICKS``."""
+    return max(0, decode_ticks_signed(raw_ticks))
 
 
 def format_timecode(start_frames: int, fps_code: int) -> str:
@@ -173,6 +185,106 @@ def decrypt_ptx(raw: bytes) -> tuple[bytes, int]:
     if not _is_plausible_ptx_plaintext(mode_dec):
         raise PtxCorruptFileError("Decrypted .ptx payload failed Z-chunk structural validation")
     return mode_dec, mode_delta
+
+
+def _derive_legacy_xor_delta(xor_value: int) -> int:
+    """Derive the byte-rolling XOR delta for legacy ``xor_type == 0x01`` (53 * 29 == 1 mod 256)."""
+    return (xor_value * 29) & 0xFF
+
+
+def _apply_byte_rolling_xor(data: bytes, delta: int, k0: int) -> bytes:
+    if len(data) <= 0x14:
+        return bytes(data)
+    table = bytes((k0 + j * delta) & 0xFF for j in range(256))
+    mask_block = table * 256
+    mask_int = int.from_bytes(mask_block, "little")
+    payload = data[0x14:]
+    parts: list[bytes] = [data[:0x14]]
+    block_size = 65536
+    for off in range(0, len(payload), block_size):
+        chunk = payload[off : off + block_size]
+        clen = len(chunk)
+        if clen == block_size:
+            xored = int.from_bytes(chunk, "little") ^ mask_int
+        else:
+            xored = int.from_bytes(chunk, "little") ^ int.from_bytes(mask_block[:clen], "little")
+        parts.append(xored.to_bytes(clen, "little"))
+    return b"".join(parts)
+
+
+def _legacy_first_chunk_offset(buf: bytes, is_big_endian: bool) -> int:
+    if len(buf) < 0x1B or buf[0x14] != 0x5A:
+        return -1
+    ver, root_size = struct.unpack_from(">HI" if is_big_endian else "<HI", buf, 0x15)
+    if ver >= 0x1000 or root_size > 0x1000:
+        return -1
+    first_pos = 0x14 + 7 + root_size
+    return first_pos if first_pos < len(buf) and buf[first_pos] == 0x5A else -1
+
+
+def _is_plausible_legacy_plaintext(buf: bytes, is_big_endian: bool) -> bool:
+    pos = _legacy_first_chunk_offset(buf, is_big_endian)
+    if pos < 0:
+        return False
+    fmt = ">HIH" if is_big_endian else "<HIH"
+    limit = len(buf)
+    count = 0
+    while pos < limit:
+        if pos + 9 > limit or buf[pos] != 0x5A:
+            return False
+        ver, size, _tag = struct.unpack_from(fmt, buf, pos + 1)
+        if ver >= 0x1000 or size < 2 or pos + 7 + size > limit:
+            return False
+        pos += 7 + size
+        count += 1
+    return count > 0 and pos == limit
+
+
+def _decrypt_legacy_byte_xor(raw: bytes, is_big_endian: bool, k0: int) -> tuple[bytes, int]:
+    alg_delta = _derive_legacy_xor_delta(raw[0x13])
+    alg_dec = _apply_byte_rolling_xor(raw, alg_delta, k0)
+    if _is_plausible_legacy_plaintext(alg_dec, is_big_endian):
+        return alg_dec, alg_delta
+    prefix = raw[: min(len(raw), 4096)]
+    for cand in range(256):
+        if cand == alg_delta:
+            continue
+        pdec = _apply_byte_rolling_xor(prefix, cand, k0)
+        if _legacy_first_chunk_offset(pdec, is_big_endian) < 0:
+            continue
+        full_dec = _apply_byte_rolling_xor(raw, cand, k0)
+        if _is_plausible_legacy_plaintext(full_dec, is_big_endian):
+            return full_dec, cand
+    raise PtxCorruptFileError("Decrypted legacy Pro Tools payload failed Z-chunk structural validation")
+
+
+def decrypt_pt_legacy(raw: bytes) -> tuple[bytes, int, bool]:
+    """Decrypt Pro Tools v5-v12+ buffers (including legacy ``xor_type=0x01`` and big-endian).
+
+    Returns ``(decrypted, xor_delta, is_big_endian)``.
+    """
+    if len(raw) < 0x20:
+        raise PtxValidationError(f"File too small to be a Pro Tools session ({len(raw)} bytes)")
+    if not raw.startswith(PTX_MAGIC):
+        raise PtxValidationError(f"Unrecognized Pro Tools magic header: {raw[:20]!r}")
+    is_big_endian = bool(raw[0x11])
+    xor_type = raw[0x12]
+    if xor_type == 0x05 and not is_big_endian:
+        dec, delta = decrypt_ptx(raw)
+        return dec, delta, False
+    k0 = raw[0x14] ^ 0x5A
+    if xor_type == 0x01:
+        dec, delta = _decrypt_legacy_byte_xor(raw, is_big_endian, k0)
+        return dec, delta, is_big_endian
+    if xor_type == 0x05:
+        nblocks = (len(raw) + 0xFFF) // 0x1000
+        candidates = [0] if nblocks <= 1 else [_derive_ptx_xor_delta(raw[0x13]), _estimate_mode_xor_delta(raw, nblocks)]
+        for delta in candidates:
+            dec = _apply_block_xor(raw, delta, k0)
+            if _is_plausible_legacy_plaintext(dec, True):
+                return dec, delta, True
+        raise PtxCorruptFileError("Decrypted big-endian Pro Tools payload failed Z-chunk structural validation")
+    raise PtxUnsupportedTemplateError(f"Unsupported Pro Tools encryption type: 0x{xor_type:02x}")
 
 
 def encrypt_ptx(decrypted: bytes, delta: int, k0: int = 0) -> bytes:

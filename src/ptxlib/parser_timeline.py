@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import base64
+from collections.abc import Sequence
+from dataclasses import dataclass
 import math
 import re
 import struct
 
 from .codec import (
     decode_ticks_relative,
+    decode_ticks_signed,
     find_subchunks,
     find_zchunk_offset,
     format_ptsl_uuid,
@@ -20,6 +23,8 @@ from .codec import (
     walk_sequential_zchunks,
 )
 from .models import (
+    AUDIO_4CC_FORMAT_MAP,
+    AUDIO_FORMAT_MAP,
     AUDIO_PULL_CODE_MAP,
     COUNTER_FORMAT_MAP,
     CROSSFADE_LINK_MAP,
@@ -566,7 +571,9 @@ def _build_audio_files_from_tree(
 
 def _parse_audio_files_regex_fallback(raw: bytes, s1003: list[bytes]) -> list[PtxAudioFile]:
     directory = ""
-    filenames: list[str] = []
+    found: list[tuple[str, str]] = []
+    seen_names: set[str] = set()
+    fmt_name_to_code = {name: code for code, name in AUDIO_FORMAT_MAP.items()}
     s103a = find_subchunks(raw, 0x103A)
     if s103a:
         blob = s103a[0]
@@ -574,16 +581,23 @@ def _parse_audio_files_regex_fallback(raw: bytes, s1003: list[bytes]) -> list[Pt
             directory = "Audio Files"
         for m in re.finditer(rb"[\x20-\x7e]{1,200}\.(?:wav|WAV|aif|aiff|AIF|AIFF|mxf|MXF|mp3|m4a|flac|sd2)", blob):
             fn = m.group().decode("utf-8", errors="replace").strip()
-            if fn not in filenames:
-                filenames.append(fn)
+            low = fn.lower()
+            if ".grp" in low or "fade files" in low or fn in seen_names:
+                continue
+            raw_tag = blob[m.end() : m.end() + 4].decode("ascii", errors="replace")
+            tag4 = raw_tag if raw_tag in AUDIO_4CC_FORMAT_MAP else ""
+            seen_names.add(fn)
+            found.append((fn, tag4))
     files: list[PtxAudioFile] = []
-    for i in range(max(len(filenames), len(s1003))):
-        fname = filenames[i] if i < len(filenames) else f"file_{i}"
+    for i in range(max(len(found), len(s1003))):
+        fname, tag4 = found[i] if i < len(found) else (f"file_{i}", "")
         file_num, sr, chs, bits, length, fmt_code = (
             _decode_audio_1003(s1003[i], i + 1) if i < len(s1003) else (i + 1, 0, 0, 0, 0, 0)
         )
+        if fmt_code == 0 and tag4 in AUDIO_4CC_FORMAT_MAP:
+            fmt_code = fmt_name_to_code.get(AUDIO_4CC_FORMAT_MAP[tag4], 0)
         dur = round(length / sr, 4) if (sr > 0 and length > 0) else None
-        files.append(PtxAudioFile(i, file_num, fname, directory, sr, chs, bits, length, dur, fmt_code))
+        files.append(PtxAudioFile(i, file_num, fname, directory, sr, chs, bits, length, dur, fmt_code, file_type_4cc=tag4))
     return files
 
 
@@ -847,8 +861,36 @@ def _decode_fade_shape(body: bytes, r0: int, tcode: int, fade: PtxFade) -> None:
         fade.curve_amount = struct.unpack_from("<h", body, r0 + 12)[0]
 
 
-def parse_compound_clips(c262c_raw: bytes | None, c2428_raw: bytes | None) -> list[PtxCompoundClip]:
-    """Decode compound clips / clip groups from ``0x262c`` and ``0x2428``."""
+def _decode_compound_member_lists(container_raw: bytes, *, is_midi: bool) -> list[list[PtxCompoundClipMember]]:
+    lists: list[list[PtxCompoundClipMember]] = []
+    outer_tag = 0x1058 if is_midi else 0x1054
+    lane_tag = 0x1057 if is_midi else 0x1052
+    for outer in find_subchunks(container_raw, outer_tag):
+        for lane in find_subchunks(outer, lane_tag):
+            members: list[PtxCompoundClipMember] = []
+            for s4f in find_subchunks(lane, 0x104F):
+                if len(s4f) >= 25:
+                    cidx = struct.unpack_from("<I", s4f, 11)[0]
+                    raw_pos = struct.unpack_from("<Q", s4f, 16)[0] & TICK_MASK_56
+                    pos = decode_ticks_relative(raw_pos) if is_midi else raw_pos
+                    flags = s4f[24]
+                    members.append(
+                        PtxCompoundClipMember(
+                            cidx, pos, flags,
+                            flags != 0 and (flags & 2) == 0,
+                            flags != 0 and (flags & 1) == 0,
+                        )
+                    )
+            lists.append(members)
+    return lists
+
+
+def parse_compound_clips(
+    c262c_raw: bytes | None,
+    c2428_raw: bytes | None,
+    c242e_raw: bytes | None = None,
+) -> list[PtxCompoundClip]:
+    """Decode compound clips / clip groups from ``0x262c``, ``0x2428`` (audio), and ``0x242e`` (MIDI)."""
     compounds: list[PtxCompoundClip] = []
     if c262c_raw:
         for idx, sub in enumerate(find_subchunks(c262c_raw, 0x262B)):
@@ -856,6 +898,7 @@ def parse_compound_clips(c262c_raw: bytes | None, c2428_raw: bytes | None) -> li
             core = _parse_region_core_2628(s28[0]) if s28 else None
             if core is not None:
                 mpl_idx: int | None = None
+                midi_mpl_idx: int | None = None
                 s23 = find_subchunks(sub, 0x2523)
                 if s23:
                     b23 = s23[0]
@@ -865,30 +908,43 @@ def parse_compound_clips(c262c_raw: bytes | None, c2428_raw: bytes | None) -> li
                         post26 = b23[p26 + len(s26[0]) :] if p26 != -1 else b""
                         if len(post26) >= 20:
                             mpl_idx = struct.unpack_from("<I", post26, 16)[0]
-                compounds.append(PtxCompoundClip(idx, core[0], core[1], core[3], member_playlist_index=mpl_idx))
+                        if len(post26) >= 24:
+                            cand_midi = struct.unpack_from("<I", post26, 20)[0]
+                            if cand_midi != 0xFFFF_FFFF:
+                                midi_mpl_idx = cand_midi
+                compounds.append(
+                    PtxCompoundClip(
+                        idx, core[0], core[1], core[3],
+                        member_playlist_index=mpl_idx, member_midi_playlist_index=midi_mpl_idx,
+                    )
+                )
     if c2428_raw:
-        member_lists: list[list[PtxCompoundClipMember]] = []
-        for s54 in find_subchunks(c2428_raw, 0x1054):
-            for s52 in find_subchunks(s54, 0x1052):
-                members: list[PtxCompoundClipMember] = []
-                for s4f in find_subchunks(s52, 0x104F):
-                    if len(s4f) >= 25:
-                        cidx = struct.unpack_from("<I", s4f, 11)[0]
-                        pos = struct.unpack_from("<Q", s4f, 16)[0] & TICK_MASK_56
-                        flags = s4f[24]
-                        members.append(
-                            PtxCompoundClipMember(
-                                cidx, pos, flags,
-                                flags != 0 and (flags & 2) == 0,
-                                flags != 0 and (flags & 1) == 0,
-                            )
-                        )
-                member_lists.append(members)
+        member_lists = _decode_compound_member_lists(c2428_raw, is_midi=False)
         for idx, comp in enumerate(compounds):
             mpl_i = comp.member_playlist_index if comp.member_playlist_index is not None else idx
             if 0 <= mpl_i < len(member_lists):
                 comp.members = member_lists[mpl_i]
+    if c242e_raw:
+        midi_lists = _decode_compound_member_lists(c242e_raw, is_midi=True)
+        for idx, comp in enumerate(compounds):
+            m_idx = (
+                comp.member_midi_playlist_index
+                if comp.member_midi_playlist_index is not None
+                else (comp.member_playlist_index if comp.member_playlist_index is not None else idx)
+            )
+            if 0 <= m_idx < len(midi_lists):
+                comp.midi_members = midi_lists[m_idx]
     return compounds
+
+
+@dataclass(frozen=True, slots=True)
+class _LaneDecodeCtx:
+    clips_by_idx: dict[int, PtxClip]
+    fades_by_idx: dict[int, PtxFade]
+    comps_by_idx: dict[int, PtxCompoundClip]
+    sample_rate: int
+    tempo_events: list[PtxTempoEvent]
+    default_bpm: float
 
 
 def parse_timeline_lanes_1054(
@@ -897,11 +953,19 @@ def parse_timeline_lanes_1054(
     fades: list[PtxFade],
     compound_clips: list[PtxCompoundClip],
     sample_rate: int,
+    *,
+    tempo_events: Sequence[PtxTempoEvent] = (),
+    default_bpm: float = 120.0,
 ) -> list[tuple[str, list[PtxClipPlacement], list[PtxFadePlacement]]]:
-    """Decode ``0x1054`` -> ``0x1052`` channel lanes into clip and fade placements."""
-    clips_by_idx = {c.index: c for c in clips}
-    fades_by_idx = {f.index: f for f in fades}
-    comps_by_idx = {cp.index: cp for cp in compound_clips}
+    """Decode ``0x1054`` -> ``0x1052`` channel lanes into clip and fade placements (sample or tick based)."""
+    ctx = _LaneDecodeCtx(
+        clips_by_idx={c.index: c for c in clips},
+        fades_by_idx={f.index: f for f in fades},
+        comps_by_idx={cp.index: cp for cp in compound_clips},
+        sample_rate=sample_rate,
+        tempo_events=list(tempo_events),
+        default_bpm=default_bpm,
+    )
     lanes: list[tuple[str, list[PtxClipPlacement], list[PtxFadePlacement]]] = []
     for s52 in find_subchunks(raw, 0x1052):
         lname, _ = read_lp_str(s52, 9, max_len=256)
@@ -916,12 +980,24 @@ def parse_timeline_lanes_1054(
                     fend = (fpos + len(s4f)) if fpos != -1 else len(s50)
                     search_pos = fend
                     is_fade = fend < len(s50) and s50[fend] == 1
-                    _decode_lane_event(s4f, is_fade, clips_by_idx, fades_by_idx, comps_by_idx, sample_rate, lane_clips, lane_fades)
+                    _decode_lane_event(s4f, is_fade, ctx, lane_clips, lane_fades)
         else:
             for s4f in find_subchunks(s52, 0x104F):
-                _decode_lane_event(s4f, False, clips_by_idx, fades_by_idx, comps_by_idx, sample_rate, lane_clips, lane_fades)
+                _decode_lane_event(s4f, False, ctx, lane_clips, lane_fades)
         lanes.append((lname, lane_clips, lane_fades))
     return lanes
+
+
+def _decode_104f_position(raw_u64: int, ctx: _LaneDecodeCtx) -> tuple[int, bool, int | None, float | None]:
+    raw_pos = raw_u64 & TICK_MASK_56
+    is_ticks = ((raw_u64 >> 56) == 0x40) or (raw_pos >= ZERO_TICKS)
+    if is_ticks:
+        start_ticks = decode_ticks_relative(raw_pos)
+        start_sec = ticks_to_seconds(ctx.tempo_events, start_ticks, ctx.default_bpm)
+        start_smp = max(0, round(start_sec * ctx.sample_rate)) if ctx.sample_rate > 0 else 0
+        return start_smp, True, start_ticks, round(start_sec, 4)
+    start_sec_opt = round(raw_pos / ctx.sample_rate, 4) if ctx.sample_rate > 0 else None
+    return raw_pos, False, None, start_sec_opt
 
 
 def _decode_clip_loop_242b(s242b: bytes) -> PtxClipLoop | None:
@@ -944,28 +1020,25 @@ def _decode_clip_loop_242b(s242b: bytes) -> PtxClipLoop | None:
 def _decode_lane_event(
     s4f: bytes,
     is_fade: bool,
-    clips_by_idx: dict[int, PtxClip],
-    fades_by_idx: dict[int, PtxFade],
-    comps_by_idx: dict[int, PtxCompoundClip],
-    sample_rate: int,
+    ctx: _LaneDecodeCtx,
     lane_clips: list[PtxClipPlacement],
     lane_fades: list[PtxFadePlacement],
 ) -> None:
     if len(s4f) < 27:
         return
     idx = struct.unpack_from("<I", s4f, 11)[0]
-    start_smp = struct.unpack_from("<Q", s4f, 16)[0] & TICK_MASK_56
+    start_smp, is_ticks, start_ticks, start_sec = _decode_104f_position(struct.unpack_from("<Q", s4f, 16)[0], ctx)
     flags = s4f[24]
     color_idx = struct.unpack_from("<H", s4f, 25)[0]
     if is_fade:
-        fade = fades_by_idx.get(idx)
+        fade = ctx.fades_by_idx.get(idx)
         lane_fades.append(
             PtxFadePlacement(
                 channel=0, fade_index=idx, start_sample=start_smp,
                 fade_type=fade.fade_type if fade else "unknown",
                 pre_samples=fade.pre_samples if fade else 0,
                 total_samples=fade.total_samples if fade else 0,
-                flags=flags,
+                flags=flags, is_ticks=is_ticks, start_ticks=start_ticks,
             )
         )
         return
@@ -977,11 +1050,11 @@ def _decode_lane_event(
         if clip_loop is not None
         else (lp_chunks[0][36] if (lp_chunks and len(lp_chunks[0]) > 36) else None)
     )
-    if is_comp and idx in comps_by_idx:
-        comp = comps_by_idx[idx]
+    if is_comp and idx in ctx.comps_by_idx:
+        comp = ctx.comps_by_idx[idx]
         cname, afname, clen, clip_obj = comp.name, "", comp.length_samples, None
     else:
-        clip_obj = clips_by_idx.get(idx)
+        clip_obj = ctx.clips_by_idx.get(idx)
         cname = clip_obj.name if clip_obj else f"clip_{idx}"
         afname = clip_obj.audio_file_name if clip_obj else ""
         clen = (clip_obj.timeline_length_samples or clip_obj.length_samples) if clip_obj else 0
@@ -996,8 +1069,8 @@ def _decode_lane_event(
     lane_clips.append(
         PtxClipPlacement(
             0, idx, cname, afname, start_smp, clen, start_smp + clen, color_idx,
-            start_seconds=round(start_smp / sample_rate, 4) if sample_rate > 0 else None,
-            duration_seconds=round(clen / sample_rate, 4) if (sample_rate > 0 and clen > 0) else None,
+            start_seconds=start_sec,
+            duration_seconds=round(clen / ctx.sample_rate, 4) if (ctx.sample_rate > 0 and clen > 0) else None,
             flags=flags,
             is_muted=is_muted,
             is_covered=(flags != 0 and (flags & 1) == 0),
@@ -1010,6 +1083,8 @@ def _decode_lane_event(
             ara_plugin_name=clip_obj.ara_plugin_name if clip_obj else "",
             ara_modification_uuid=clip_obj.ara_modification_uuid if clip_obj else "",
             clip_loop=clip_loop,
+            is_ticks=is_ticks,
+            start_ticks=start_ticks,
         )
     )
 
@@ -1105,6 +1180,8 @@ def _decode_playlist_1014(
                         ara_plugin_name=plc.ara_plugin_name,
                         ara_modification_uuid=plc.ara_modification_uuid,
                         clip_loop=plc.clip_loop,
+                        is_ticks=plc.is_ticks,
+                        start_ticks=plc.start_ticks,
                     )
                 )
             for fpl in lanes[lidx][2]:
@@ -1112,6 +1189,7 @@ def _decode_playlist_1014(
                     PtxFadePlacement(
                         ch_i, fpl.fade_index, fpl.start_sample, fpl.fade_type,
                         fpl.pre_samples, fpl.total_samples, fpl.flags,
+                        is_ticks=fpl.is_ticks, start_ticks=fpl.start_ticks,
                     )
                 )
     return PtxPlaylist(
@@ -1126,11 +1204,13 @@ def parse_midi_data(
     c1058_raw: bytes | None,
     tempo_events: list[PtxTempoEvent],
     default_bpm: float = 120.0,
+    *,
+    compound_clips: Sequence[PtxCompoundClip] = (),
 ) -> tuple[list[PtxMidiChunk], list[PtxMidiClip], dict[str, list[PtxMidiPlacement]]]:
     """Decode MIDI event chunks (``0x2000``), MIDI clips (``0x2634``), and placements (``0x1058``)."""
     chunks = _parse_midi_chunks_2000(c2000_raw) if c2000_raw else []
     clips = _parse_midi_clips_2634(c2634_raw) if c2634_raw else []
-    playlists = _parse_midi_playlists_1058(c1058_raw, clips, tempo_events, default_bpm) if c1058_raw else {}
+    playlists = _parse_midi_playlists_1058(c1058_raw, clips, tempo_events, default_bpm, compound_clips) if c1058_raw else {}
     return chunks, clips, playlists
 
 
@@ -1157,7 +1237,7 @@ def _parse_mdnlb_notes(raw: bytes, start: int, end: int) -> list[PtxMidiNote]:
     r = start + 15
     notes: list[PtxMidiNote] = []
     for _ in range(min(n_notes, (end - r) // 35)):
-        tick = decode_ticks_relative(struct.unpack_from("<Q", raw, r)[0] & TICK_MASK_56)
+        tick = decode_ticks_signed(struct.unpack_from("<Q", raw, r)[0] & TICK_MASK_56)
         pitch = raw[r + 8] & 0x7F
         dur = struct.unpack_from("<Q", raw, r + 9)[0] & TICK_MASK_56
         vel = raw[r + 17] & 0x7F
@@ -1265,7 +1345,7 @@ def _parse_midi_clips_2634(raw: bytes) -> list[PtxMidiClip]:
         p28 = sub.find(s28[0], 9)
         end28 = (p28 + len(s28[0])) if p28 != -1 else len(sub)
         chunk_idx = struct.unpack_from("<I", sub, end28)[0] if end28 + 4 <= len(sub) else 0
-        clips.append(PtxMidiClip(idx, core[0], decode_ticks_relative(core[1]), core[3], chunk_idx))
+        clips.append(PtxMidiClip(idx, core[0], decode_ticks_signed(core[1]), core[3], chunk_idx))
     return clips
 
 
@@ -1274,8 +1354,10 @@ def _parse_midi_playlists_1058(
     clips: list[PtxMidiClip],
     tempo_events: list[PtxTempoEvent],
     default_bpm: float,
+    compound_clips: Sequence[PtxCompoundClip] = (),
 ) -> dict[str, list[PtxMidiPlacement]]:
     clips_by_idx = {c.index: c for c in clips}
+    comps_by_idx = {cp.index: cp for cp in compound_clips}
     playlists: dict[str, list[PtxMidiPlacement]] = {}
     for s57 in find_subchunks(raw, 0x1057):
         tname, _ = read_lp_str(s57, 9, max_len=256)
@@ -1288,8 +1370,15 @@ def _parse_midi_playlists_1058(
             cidx = struct.unpack_from("<I", s4f, 11)[0]
             start_tick = decode_ticks_relative(struct.unpack_from("<Q", s4f, 16)[0] & TICK_MASK_56)
             flags = s4f[24]
-            mc = clips_by_idx.get(cidx)
-            clen = mc.length_ticks if mc else 0
+            is_comp = len(s4f) > 27 and s4f[27] == 1
+            if is_comp and cidx in comps_by_idx:
+                comp = comps_by_idx[cidx]
+                cname = comp.name
+                clen = comp.length_samples
+            else:
+                mc = clips_by_idx.get(cidx)
+                cname = mc.name if mc else f"midi_clip_{cidx}"
+                clen = mc.length_ticks if mc else 0
             t0 = ticks_to_seconds(tempo_events, start_tick, default_bpm)
             t1 = ticks_to_seconds(tempo_events, start_tick + clen, default_bpm) if clen > 0 else t0
             lp_chunks = find_subchunks(s4f, 0x242B)
@@ -1297,7 +1386,7 @@ def _parse_midi_playlists_1058(
             dest.append(
                 PtxMidiPlacement(
                     clip_index=cidx,
-                    clip_name=mc.name if mc else f"midi_clip_{cidx}",
+                    clip_name=cname,
                     start_tick=start_tick,
                     length_ticks=clen,
                     flags=flags,
@@ -1305,6 +1394,7 @@ def _parse_midi_playlists_1058(
                     start_seconds=round(t0, 4),
                     duration_seconds=round(t1 - t0, 4) if clen > 0 else None,
                     clip_loop=clip_loop,
+                    is_compound=is_comp,
                 )
             )
     return playlists

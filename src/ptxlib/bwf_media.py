@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, datetime
+import math
 import os
 from pathlib import Path
 import secrets
@@ -501,3 +502,188 @@ def clone_protools_wav(
         regn_stem=mf.regn_stem,
         regn_time_references=mf.regn_time_references,
     )
+
+
+@dataclass(frozen=True, slots=True)
+class _SynthSpec:
+    sample_rate: int
+    channels: int
+    bit_depth: int
+    mode: str
+    frequency_hz: float
+    gain_db: float
+    big_endian: bool
+
+
+def _validate_placeholder_params(
+    dest_path: str | Path,
+    sample_rate: int,
+    channels: int,
+    bit_depth: int,
+    frames: int,
+    mode: str,
+    valid_bits: tuple[int, ...],
+) -> Path:
+    dst = Path(dest_path)
+    if is_unsafe_local_path(dst):
+        raise PtxValidationError(f"Refusing unsafe or network output audio path: {dst}")
+    if isinstance(sample_rate, bool) or not isinstance(sample_rate, int) or not (1 <= sample_rate <= 10_000_000):
+        raise PtxValidationError(f"Invalid sample_rate: {sample_rate!r}")
+    if isinstance(channels, bool) or not isinstance(channels, int) or not (1 <= channels <= 64):
+        raise PtxValidationError(f"Invalid channels: {channels!r}")
+    if isinstance(bit_depth, bool) or bit_depth not in valid_bits:
+        raise PtxValidationError(f"Unsupported bit_depth {bit_depth!r} (expected one of {valid_bits})")
+    if isinstance(frames, bool) or not isinstance(frames, int) or frames < 0:
+        raise PtxValidationError(f"frames must be a non-negative int, got {frames!r}")
+    if mode not in ("silence", "sine"):
+        raise PtxValidationError(f"Unsupported placeholder audio mode {mode!r} (expected 'silence' or 'sine')")
+    return dst
+
+
+def _encode_ieee_extended80(val: float) -> bytes:
+    if val == 0.0:
+        return b"\x00" * 10
+    sign = 0x8000 if val < 0 else 0
+    mant, exp = math.frexp(abs(val))
+    biased_exp = (exp - 1) + 16383
+    int_mant = int(round(math.ldexp(mant, 64)))
+    if int_mant >= (1 << 64):
+        int_mant >>= 1
+        biased_exp += 1
+    return struct.pack(">HII", sign | (biased_exp & 0x7FFF), (int_mant >> 32) & 0xFFFF_FFFF, int_mant & 0xFFFF_FFFF)
+
+
+def _render_pcm_block(spec: _SynthSpec, start_frame: int, count: int) -> bytes:
+    bps = spec.bit_depth // 8
+    frame_bytes = bps * spec.channels
+    if spec.mode == "silence" or count <= 0:
+        return b"\x00" * (count * frame_bytes)
+    amp = min(1.0, 10.0 ** (spec.gain_db / 20.0))
+    step = 2.0 * math.pi * spec.frequency_hz / float(spec.sample_rate)
+    out = bytearray(count * frame_bytes)
+    endian = ">" if spec.big_endian else "<"
+    pos = 0
+    for i in range(count):
+        v = amp * math.sin(step * (start_frame + i))
+        if spec.bit_depth == 16:
+            s = struct.pack(f"{endian}h", max(-32768, min(32767, int(round(v * 32767.0)))))
+        elif spec.bit_depth == 24:
+            iv = max(-8388608, min(8388607, int(round(v * 8388607.0))))
+            s = iv.to_bytes(3, "big" if spec.big_endian else "little", signed=True)
+        else:
+            s = struct.pack(f"{endian}f", v)
+        sample_frame = s if spec.channels == 1 else s * spec.channels
+        out[pos : pos + frame_bytes] = sample_frame
+        pos += frame_bytes
+    return bytes(out)
+
+
+def _stream_synth_pcm(fh: BinaryIO, spec: _SynthSpec, frames: int) -> None:
+    frame_bytes = spec.channels * (spec.bit_depth // 8)
+    block_frames = max(1, _COPY_BLOCK_BYTES // max(1, frame_bytes))
+    done = 0
+    while done < frames:
+        take = min(block_frames, frames - done)
+        fh.write(_render_pcm_block(spec, done, take))
+        done += take
+
+
+def write_placeholder_wav(
+    dest_path: str | Path,
+    *,
+    sample_rate: int,
+    channels: int = 1,
+    bit_depth: int = 24,
+    frames: int,
+    mode: str = "silence",
+    frequency_hz: float = 1000.0,
+    gain_db: float = -18.0,
+    time_reference: int = 0,
+    stem: str | None = None,
+) -> Path:
+    """Atomically synthesize a valid RIFF/WAVE + BWF ``bext`` placeholder file in pure Python."""
+    dst = _validate_placeholder_params(dest_path, sample_rate, channels, bit_depth, frames, mode, (16, 24, 32))
+    if isinstance(time_reference, bool) or not isinstance(time_reference, int) or time_reference < 0:
+        raise PtxValidationError(f"time_reference must be a non-negative int, got {time_reference!r}")
+    bps = bit_depth // 8
+    block_align = channels * bps
+    data_size = frames * block_align
+    af_tag = 3 if bit_depth == 32 else 1
+    fmt_payload = struct.pack("<HHIIHH", af_tag, channels, sample_rate, sample_rate * block_align, block_align, bit_depth)
+    now_utc = datetime.now(UTC)
+    bext_raw = bytearray(
+        _mutate_bext_payload(
+            None,
+            orig_ref=f"PTX{secrets.token_hex(14)[:29]}",
+            orig_date=now_utc.strftime("%Y-%m-%d"),
+            orig_time=now_utc.strftime("%H:%M:%S"),
+            time_ref=time_reference,
+            umid64=_mint_umid64(b""),
+        )
+    )
+    if stem:
+        bext_raw[0:256] = stem.encode("ascii", "replace")[:256].ljust(256, b"\x00")
+    bext_payload = bytes(bext_raw)
+    riff_size = 4 + (8 + len(bext_payload)) + (8 + len(fmt_payload)) + (8 + data_size + (data_size & 1))
+    if riff_size > _MAX_RIFF_U32:
+        raise PtxValidationError(f"Placeholder WAV exceeds 4 GiB RIFF ceiling ({riff_size} bytes)")
+    spec = _SynthSpec(sample_rate, channels, bit_depth, mode, frequency_hz, gain_db, big_endian=False)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.tmp.", dir=str(dst.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as out_fh:
+            out_fh.write(b"RIFF" + struct.pack("<I", riff_size) + b"WAVE")
+            out_fh.write(b"bext" + struct.pack("<I", len(bext_payload)) + bext_payload)
+            out_fh.write(b"fmt " + struct.pack("<I", len(fmt_payload)) + fmt_payload)
+            out_fh.write(b"data" + struct.pack("<I", data_size))
+            _stream_synth_pcm(out_fh, spec, frames)
+            if data_size & 1:
+                out_fh.write(b"\x00")
+            out_fh.flush()
+            os.fsync(out_fh.fileno())
+        os.replace(tmp_path, dst)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return dst
+
+
+def write_placeholder_aiff(
+    dest_path: str | Path,
+    *,
+    sample_rate: int,
+    channels: int = 1,
+    bit_depth: int = 24,
+    frames: int,
+    mode: str = "silence",
+    frequency_hz: float = 1000.0,
+    gain_db: float = -18.0,
+) -> Path:
+    """Atomically synthesize a valid big-endian ``FORM``/``AIFF`` placeholder file in pure Python."""
+    dst = _validate_placeholder_params(dest_path, sample_rate, channels, bit_depth, frames, mode, (16, 24))
+    data_size = frames * channels * (bit_depth // 8)
+    comm_payload = struct.pack(">hIh", channels, frames, bit_depth) + _encode_ieee_extended80(float(sample_rate))
+    ssnd_size = 8 + data_size
+    form_size = 4 + (8 + len(comm_payload)) + (8 + ssnd_size + (ssnd_size & 1))
+    if form_size > _MAX_RIFF_U32:
+        raise PtxValidationError(f"Placeholder AIFF exceeds 4 GiB FORM ceiling ({form_size} bytes)")
+    spec = _SynthSpec(sample_rate, channels, bit_depth, mode, frequency_hz, gain_db, big_endian=True)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.tmp.", dir=str(dst.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as out_fh:
+            out_fh.write(b"FORM" + struct.pack(">I", form_size) + b"AIFF")
+            out_fh.write(b"COMM" + struct.pack(">I", len(comm_payload)) + comm_payload)
+            out_fh.write(b"SSND" + struct.pack(">III", ssnd_size, 0, 0))
+            _stream_synth_pcm(out_fh, spec, frames)
+            if ssnd_size & 1:
+                out_fh.write(b"\x00")
+            out_fh.flush()
+            os.fsync(out_fh.fileno())
+        os.replace(tmp_path, dst)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return dst
