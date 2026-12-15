@@ -67,6 +67,7 @@ def _cmd_info(args: argparse.Namespace) -> int:
         "protools_version": info.protools_version,
         "sample_rate": info.sample_rate,
         "bit_depth": info.bit_depth,
+        "pan_depth_db": info.pan_depth_db,
         "tempo_bpm": info.tempo_bpm,
         "tracks": len(sess.tracks),
         "track_types": dict(Counter(t.track_type for t in sess.tracks)),
@@ -81,7 +82,8 @@ def _cmd_info(args: argparse.Namespace) -> int:
         print(json.dumps(summary, indent=2))
         return 0
     print(f"File: {summary['file']} (sha256={sha[:12]})")
-    print(f"  Pro Tools: {info.protools_version} | {info.sample_rate} Hz / {info.bit_depth}-bit | {info.tempo_bpm} BPM")
+    pan_s = f" | Pan {info.pan_depth_db:.1f} dB" if info.pan_depth_db is not None else ""
+    print(f"  Pro Tools: {info.protools_version} | {info.sample_rate} Hz / {info.bit_depth}-bit{pan_s} | {info.tempo_bpm} BPM")
     print(f"  Tracks: {summary['tracks']} {summary['track_types']} | Inserts: {summary['inserts']} | Sends: {summary['sends']}")
     print(f"  0x0002 valid: {chk.is_valid} | Warnings: {len(sess.warnings)}")
     return 0

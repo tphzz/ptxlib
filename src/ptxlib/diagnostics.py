@@ -223,7 +223,7 @@ def diff_ptx_sessions(
     sb = session_b if isinstance(session_b, ParsedPtxSession) else ParsedPtxSession.open(session_b)
 
     info_changes: dict[str, tuple[Any, Any]] = {}
-    for attr in ("sample_rate", "bit_depth", "audio_format_name", "frame_rate_label", "start_timecode", "pull_code", "loop_playback", "record_mode"):
+    for attr in ("sample_rate", "bit_depth", "audio_format_name", "pan_depth_db", "frame_rate_label", "start_timecode", "pull_code", "loop_playback", "record_mode"):
         va, vb = getattr(sa.info, attr), getattr(sb.info, attr)
         if va != vb:
             info_changes[attr] = (va, vb)

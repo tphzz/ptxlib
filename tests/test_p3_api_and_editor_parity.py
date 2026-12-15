@@ -24,7 +24,7 @@ from ptxlib.cli import main as cli_main
 
 
 def test_public_api_030_facades_and_buffer_unification(tmp_path: Path) -> None:
-    assert ptxlib.__version__ == "0.3.0"
+    assert ptxlib.__version__ == "0.3.1"
     assert ptxlib.PtxBuffer is ptx_lowlevel.PtxBuffer
     assert ptx_lowlevel.NewAudioTrackSpec is ptx_lowlevel.NewTrackSpec
 

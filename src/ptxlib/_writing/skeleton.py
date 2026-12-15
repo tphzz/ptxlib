@@ -27,6 +27,7 @@ from .._core.models import (
     PtxMeterEvent,
     PtxTempoEvent,
     PtxValidationError,
+    resolve_pan_depth_code,
 )
 from .._core.units import parse_fps_code
 from .blueprints import build_signal_path_2602, resolve_track_format_codes
@@ -51,6 +52,7 @@ def build_session_format_1028(
     bit_depth: int = 24,
     audio_format: str = "WAV",
     is_interleaved: bool = True,
+    pan_depth_db: float = -3.0,
 ) -> bytes:
     """Build a clean-room ``0x1028`` (v10) session audio format Z-chunk."""
     if sample_rate not in VALID_PROTOOLS_SAMPLE_RATES:
@@ -60,6 +62,7 @@ def build_session_format_1028(
     fmt_u = audio_format.strip().upper()
     if fmt_u not in ("WAV", "WAVE", "BWF", "AIFF", "AIF"):
         raise PtxValidationError(f"Unsupported audio_format: {audio_format!r}")
+    pan_code = resolve_pan_depth_code(pan_depth_db)
     is_aiff = fmt_u in ("AIFF", "AIF")
     is_float = bit_depth == 32
     stored_bd = 24 if is_float else bit_depth
@@ -71,7 +74,7 @@ def build_session_format_1028(
         + b"\x02"
         + struct.pack("<I", 0)
         + (b"\x00" * 5)
-        + bytes([2, 2, fl, 1 if is_interleaved else 0])
+        + bytes([2, pan_code, fl, 1 if is_interleaved else 0])
         + struct.pack("<I", bit_depth)
         + b"\x00\x00"
     )
@@ -325,6 +328,7 @@ def create_blank_ptx_decrypted(
     loop_playback: bool = False,
     record_mode: int = 0,
     xor_seed: int = 0x53,
+    pan_depth_db: float = -3.0,
 ) -> tuple[bytearray, int, int]:
     """Synthesize a validated decrypted blank ``.ptx`` buffer tuple ``(data, xor_delta, k0)``."""
     b2028 = build_tempo_chunk_2028([PtxTempoEvent(0, tempo_bpm)], sample_rate=sample_rate)
@@ -346,7 +350,7 @@ def create_blank_ptx_decrypted(
     empty_103a = build_zchunk(0x103A, empty_u32, version=1)
     chunks: list[bytes] = [
         build_empty_2519(),
-        build_session_format_1028(sample_rate=sample_rate, bit_depth=bit_depth, audio_format=audio_format, is_interleaved=is_interleaved),
+        build_session_format_1028(sample_rate=sample_rate, bit_depth=bit_depth, audio_format=audio_format, is_interleaved=is_interleaved, pan_depth_db=pan_depth_db),
         build_zchunk(0x0F3D, empty_u32, version=1),
         build_zchunk(0x1004, empty_u32 + empty_103a + empty_u32 + empty_103a, version=3),
         build_transport_chunk_2058(loop_playback=loop_playback, record_mode=record_mode),
@@ -405,6 +409,7 @@ def create_blank_ptx_bytes(
     record_mode: int = 0,
     xor_seed: int | None = None,
     xor_delta: int = 0x53,
+    pan_depth_db: float = -3.0,
 ) -> bytes:
     """Synthesize a complete, valid, donor-free blank ``.ptx`` / ``.ptxt`` buffer from scratch."""
     seed = xor_seed if xor_seed is not None else xor_delta
@@ -414,6 +419,6 @@ def create_blank_ptx_bytes(
         session_length=session_length, tempo_bpm=tempo_bpm, meter=meter,
         key_signatures=key_signatures, pull_code=pull_code, main_out_name=main_out_name,
         buses=buses, io_preset=io_preset, loop_playback=loop_playback,
-        record_mode=record_mode, xor_seed=seed,
+        record_mode=record_mode, xor_seed=seed, pan_depth_db=pan_depth_db,
     )
     return encrypt_ptx(bytes(plain_buf), delta, k0=k0)

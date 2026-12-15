@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import bisect
 from dataclasses import dataclass, field
+import math
 from pathlib import Path
 import struct
 from typing import Any, Literal, Protocol, TypedDict
@@ -85,6 +86,32 @@ AUDIO_FORMAT_MAP: dict[int, str] = {
     4: "AIFF",
     17: "MXF",
 }
+
+PAN_DEPTH_CODE_MAP: dict[int, float] = {
+    1: -2.5,
+    2: -3.0,
+    3: -4.5,
+    4: -6.0,
+}
+
+PAN_DEPTH_DB_TO_CODE: dict[float, int] = {db: code for code, db in PAN_DEPTH_CODE_MAP.items()}
+
+VALID_PROTOOLS_PAN_DEPTHS: tuple[float, ...] = (-2.5, -3.0, -4.5, -6.0)
+
+
+def resolve_pan_depth_code(pan_depth_db: float | int) -> int:
+    """Validate and map a Pro Tools session pan depth in dB to its ``0x1028`` enum byte."""
+    if isinstance(pan_depth_db, bool) or not isinstance(pan_depth_db, (int, float)):
+        raise PtxValidationError(f"Unsupported Pro Tools pan depth: {pan_depth_db!r}")
+    val = float(pan_depth_db)
+    if not math.isfinite(val):
+        raise PtxValidationError(f"Unsupported Pro Tools pan depth: {pan_depth_db!r}")
+    for valid_db, code in PAN_DEPTH_DB_TO_CODE.items():
+        if abs(val - valid_db) < 1e-6:
+            return code
+    raise PtxValidationError(
+        f"Unsupported Pro Tools pan depth: {pan_depth_db!r} (valid: {VALID_PROTOOLS_PAN_DEPTHS})"
+    )
 
 AUDIO_4CC_FORMAT_MAP: dict[str, str] = {
     "WAVE": "WAV",
@@ -405,6 +432,8 @@ class PtxSessionInfo:
     is_legacy: bool = False
     is_big_endian: bool = False
     legacy_major_version: int | None = None
+    pan_depth_code: int | None = None
+    pan_depth_db: float | None = None
 
 
 @dataclass
@@ -1507,6 +1536,7 @@ class PtxSessionSettings:
     pull_code: int | None = None
     loop_playback: bool | None = None
     record_mode: str | int | None = None
+    pan_depth_db: float | None = None
 
     def has_any(self) -> bool:
         """Return ``True`` when at least one setting field is non-``None``."""

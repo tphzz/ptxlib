@@ -85,6 +85,92 @@ def test_patch_session_audio_format_1028_roundtrip_and_guards():
         patch_session_audio_format_1028(hdr_only, sample_rate=48000)
 
 
+def test_pan_depth_1028_parse_patch_builder_and_validation() -> None:
+    from ptxlib import (
+        PtxSessionBuilder,
+        PtxSessionSettings,
+        PtxSessionSpec,
+        PtxUnsupportedTemplateError,
+        PtxValidationError,
+        diff_ptx_sessions,
+        verify_directory_0002,
+    )
+    from ptxlib.constants import PAN_DEPTH_CODE_MAP, PAN_DEPTH_DB_TO_CODE, VALID_PROTOOLS_PAN_DEPTHS
+    from ptxlib.patches import patch_session_settings
+
+    assert VALID_PROTOOLS_PAN_DEPTHS == (-2.5, -3.0, -4.5, -6.0)
+    assert PAN_DEPTH_CODE_MAP == {1: -2.5, 2: -3.0, 3: -4.5, 4: -6.0}
+    assert PAN_DEPTH_DB_TO_CODE == {-2.5: 1, -3.0: 2, -4.5: 3, -6.0: 4}
+
+    # Builder default (-3.0 dB) and explicit pan depths round-trip cleanly + pass 0x0002 validation
+    for expected_code, depth_db in PAN_DEPTH_CODE_MAP.items():
+        raw_built = PtxSessionBuilder(sample_rate=48000, pan_depth_db=depth_db).to_bytes()
+        sess = PtxSession.from_bytes(raw_built)
+        assert sess.info.pan_depth_code == expected_code
+        assert sess.info.pan_depth_db == pytest.approx(depth_db)
+        assert verify_directory_0002(raw_built).is_valid is True
+
+    # Spec JSON roundtrip preserves pan_depth_db and defaults to -3.0 when omitted
+    spec = PtxSessionBuilder(pan_depth_db=-4.5).to_spec()
+    assert spec.pan_depth_db == pytest.approx(-4.5)
+    assert PtxSessionSpec.from_json(spec.to_json()).pan_depth_db == pytest.approx(-4.5)
+    assert PtxSessionSpec.from_dict({"sample_rate": 48000}).pan_depth_db == pytest.approx(-3.0)
+
+    # Patch via patch_session_audio_format_1028, patch_session_settings, and PtxSession.edit()
+    base = PtxSessionBuilder(pan_depth_db=-3.0).to_bytes()
+    p6 = patch_session_audio_format_1028(base, pan_depth_db=-6.0)
+    assert PtxSession.from_bytes(p6).info.pan_depth_db == pytest.approx(-6.0)
+    assert PtxSession.from_bytes(p6).info.pan_depth_code == 4
+    assert diff_ptx_sessions(PtxSession.from_bytes(base), PtxSession.from_bytes(p6)).info_changes["pan_depth_db"] == (-3.0, -6.0)
+
+    p25, changes = patch_session_settings(base, PtxSessionSettings(pan_depth_db=-2.5))
+    assert changes["pan_depth_db"] == -2.5
+    assert PtxSession.from_bytes(p25).info.pan_depth_db == pytest.approx(-2.5)
+    assert PtxSession.from_bytes(p25).info.pan_depth_code == 1
+
+    with PtxSession.from_bytes(base).edit() as ed:
+        ed.set_session_settings(pan_depth_db=-4.5)
+        edited = ed.to_bytes()
+    assert PtxSession.from_bytes(edited).info.pan_depth_db == pytest.approx(-4.5)
+    assert PtxSession.from_bytes(edited).info.pan_depth_code == 3
+    assert verify_directory_0002(edited).is_valid is True
+
+    # v9 0x1028 chunk reads & patches pan_depth_code at raw[-8] (both len>=31 and len==30)
+    dec0, delta0 = decrypt_ptx(_build_synthetic_ptx())
+    assert PtxSession.from_bytes(_build_synthetic_ptx()).info.pan_depth_db is None
+    from ptxlib.lowlevel import splice_top_chunk
+    for pad_len in (10, 5):  # len(raw) == 35 and len(raw) == 30
+        buf_v9 = bytearray(dec0)
+        v9_body = bytes([3, 24]) + struct.pack("<I", 48000) + (b"\x00" * pad_len) + bytes([1, 2, 4, 0, 0, 24, 0, 0, 0, 0])
+        splice_top_chunk(buf_v9, 0x1028, build_zchunk(0x1028, v9_body, version=9))
+        raw_v9 = encrypt_ptx(bytes(buf_v9), delta0)
+        s_v9 = PtxSession.from_bytes(raw_v9)
+        assert s_v9.info.pan_depth_code == 4 and s_v9.info.pan_depth_db == pytest.approx(-6.0)
+        # Patching bit_depth alone on v9 preserves pan_depth_db; patching pan_depth_db updates raw[-8]
+        p_v9_bd = patch_session_audio_format_1028(raw_v9, bit_depth=24)
+        assert PtxSession.from_bytes(p_v9_bd).info.pan_depth_db == pytest.approx(-6.0)
+        p_v9_pan = patch_session_audio_format_1028(raw_v9, pan_depth_db=-2.5)
+        assert PtxSession.from_bytes(p_v9_pan).info.pan_depth_db == pytest.approx(-2.5)
+
+    # Template-backed build_offline_ptx_bytes forwarding & None preservation
+    from ptxlib import OfflinePtxWriteRequest, build_offline_ptx_bytes
+    raw_preserved, _ = build_offline_ptx_bytes(p6, OfflinePtxWriteRequest())
+    assert PtxSession.from_bytes(raw_preserved).info.pan_depth_db == pytest.approx(-6.0)
+    raw_flat, _ = build_offline_ptx_bytes(base, OfflinePtxWriteRequest(pan_depth_db=-4.5))
+    assert PtxSession.from_bytes(raw_flat).info.pan_depth_db == pytest.approx(-4.5)
+    raw_nested, _ = build_offline_ptx_bytes(base, OfflinePtxWriteRequest(session_settings=PtxSessionSettings(pan_depth_db=-2.5)))
+    assert PtxSession.from_bytes(raw_nested).info.pan_depth_db == pytest.approx(-2.5)
+
+    # Validation & truncated chunk guards
+    with pytest.raises(PtxValidationError):
+        PtxSessionSpec.from_dict({"pan_depth_db": None})
+    for bad in (-2.0, 0.0, 3.0, "-3.0", float("nan"), float("inf"), True, False):
+        with pytest.raises(PtxValidationError):
+            patch_session_audio_format_1028(base, pan_depth_db=bad)  # type: ignore[arg-type]
+    with pytest.raises(PtxUnsupportedTemplateError, match="pan depth"):
+        patch_session_audio_format_1028(_build_synthetic_ptx(), pan_depth_db=-4.5)
+
+
 def test_serialize_103a_1001_104f_1052_1014_roundtrip_and_variants():
     tree = serialize_directory_tree_103a([
         PtxDirTreeEntry(0, 0xFFFFFFFF, "Macintosh HD", b"\x33\x59\xad\xe3"),

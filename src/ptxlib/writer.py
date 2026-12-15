@@ -572,6 +572,7 @@ def write_offline_ptx_session(request: OfflinePtxWriteRequest) -> OfflinePtxWrit
             audio_format=eff.audio_format or "WAV",
             is_interleaved=True if eff.is_interleaved is None else eff.is_interleaved,
             fps_code=eff.fps_code if eff.fps_code is not None else 1,
+            pan_depth_db=-3.0 if eff.pan_depth_db is None else eff.pan_depth_db,
         )
         base_src = PtxBuffer(plain, delta, k0)
     final_buf, result = build_offline_ptx_buffer(base_src, request)

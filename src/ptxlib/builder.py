@@ -31,6 +31,7 @@ from .diagnostics import relink_check, verify_directory_0002
 from .editor import BusHandle
 from ._core.models import (
     FPS_CODE_MAP,
+    PAN_DEPTH_CODE_MAP,
     AudioFileWriteSpec,
     PtxBusRequest,
     PtxClipLoop,
@@ -50,6 +51,7 @@ from ._core.models import (
     PtxTempoEvent,
     PtxTrackStatePatch,
     PtxValidationError,
+    resolve_pan_depth_code,
 )
 from .patch_builder import PtxPatchBuilder
 from ._core.stock_plugins import StockPluginSpec
@@ -531,6 +533,7 @@ class PtxSessionSpec:
     markers: list[dict[str, Any]] = field(default_factory=list)
     groups: list[dict[str, Any]] = field(default_factory=list)
     key_signatures: list[dict[str, Any]] = field(default_factory=list)
+    pan_depth_db: float = -3.0
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize this spec to a plain JSON-compatible dictionary."""
@@ -572,6 +575,7 @@ class PtxSessionSpec:
             if io_preset_raw not in ("stereo", "5.1"):
                 raise PtxValidationError(f"Unsupported io_preset: {io_preset_raw!r}")
             io_preset: Literal["stereo", "5.1"] = "5.1" if io_preset_raw == "5.1" else "stereo"
+            pan_code = resolve_pan_depth_code(data.get("pan_depth_db", -3.0))
             return cls(
                 sample_rate=int(sr_raw),
                 bit_depth=int(bd_raw),
@@ -594,6 +598,7 @@ class PtxSessionSpec:
                 markers=list(data.get("markers", ())),
                 groups=list(data.get("groups", ())),
                 key_signatures=list(data.get("key_signatures", ())),
+                pan_depth_db=PAN_DEPTH_CODE_MAP[pan_code],
             )
         except PtxValidationError:
             raise
@@ -644,6 +649,7 @@ class PtxSessionBuilder:
         deselect_all_tracks: bool = True,
         catalog: AaxPluginCatalog | None = None,
         preset_library: AaxPresetLibrary | None = None,
+        pan_depth_db: float = -3.0,
     ) -> None:
         if isinstance(sample_rate, bool) or isinstance(bit_depth, bool) or isinstance(tempo, bool):
             raise PtxValidationError("sample_rate, bit_depth, and tempo cannot be bool")
@@ -668,6 +674,7 @@ class PtxSessionBuilder:
         self.bit_depth = bit_depth
         self.audio_format = audio_format
         self.is_interleaved = is_interleaved
+        self.pan_depth_db = PAN_DEPTH_CODE_MAP[resolve_pan_depth_code(pan_depth_db)]
         self.tempo_events: list[PtxTempoEvent] = [PtxTempoEvent(0, float(tempo))]
         self.meter_events: list[PtxMeterEvent] = [PtxMeterEvent(0, meter[0], meter[1], bar=1)]
         self.key_signatures: list[PtxKeySignature] = []
@@ -1077,6 +1084,7 @@ class PtxSessionBuilder:
                 for g in self._groups
             ],
             key_signatures=[{"key": format_key_signature(k.sharps, k.is_major), "bar": self._spec_key_sig_bar(k.tick)} for k in self.key_signatures],
+            pan_depth_db=self.pan_depth_db,
         )
 
     @staticmethod
@@ -1131,6 +1139,7 @@ class PtxSessionBuilder:
                 io_preset=spec.io_preset, pull=spec.pull, loop_playback=spec.loop_playback,
                 record_mode=spec.record_mode, deselect_all_tracks=spec.deselect_all_tracks,
                 catalog=catalog, preset_library=preset_library,
+                pan_depth_db=spec.pan_depth_db,
             )
             if spec.tempo_map:
                 b.set_tempo_map([PtxTempoEvent(int(e["tick"]), float(e["bpm"])) for e in spec.tempo_map])
@@ -1222,6 +1231,7 @@ class PtxSessionBuilder:
             deselect_all_tracks=self.deselect_all_tracks,
             track_order=tuple(tr.name for tr in self._tracks),
             session_dir=session_dir if session_dir is not None else Path("."),
+            pan_depth_db=self.pan_depth_db,
         )
 
     def _queue_builder_post_patches(self, pb: PtxPatchBuilder) -> None:
@@ -1264,6 +1274,7 @@ class PtxSessionBuilder:
             tempo_bpm=self.tempo_events[0].bpm, meter=(self.meter_events[0].numerator, self.meter_events[0].denominator),
             key_signatures=self.key_signatures, pull_code=self.pull_code, main_out_name=self.main_out,
             buses=self._buses, io_preset=self.io_preset, loop_playback=self.loop_playback, record_mode=self.record_mode,
+            pan_depth_db=self.pan_depth_db,
         )
         final_buf, _res = build_offline_ptx_buffer(
             PtxBuffer(plain, delta, k0),

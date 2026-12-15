@@ -35,7 +35,8 @@ from .._writing.index import apply_inserted_top_chunk_index_0002, apply_rebuilt_
 from .._writing.primitives import build_zchunk, parse_index_0002
 
 _AUDIO_FIELDS = (
-    "sample_rate", "bit_depth", "audio_format", "is_interleaved", "audio_pull_rate", "video_pull_rate",
+    "sample_rate", "bit_depth", "audio_format", "is_interleaved",
+    "audio_pull_rate", "video_pull_rate", "pan_depth_db",
 )
 _TC_FIELDS = ("fps_code", "start_frames", "feet_frames_rate", "session_length")
 _UI_FIELDS = (
@@ -85,6 +86,7 @@ def patch_session_settings_on_buffer(
     pull_code: int | None = None,
     loop_playback: bool | None = None,
     record_mode: str | int | None = None,
+    pan_depth_db: float | None = None,
 ) -> dict[str, Any]:
     """Patch ``0x1028``, ``0x204D``, ``0x2023``, ``0x2058``, and UI settings in-place on *ptx_buf*."""
     merged = _merge_session_settings(
@@ -92,7 +94,8 @@ def patch_session_settings_on_buffer(
         {
             "sample_rate": sample_rate, "bit_depth": bit_depth, "audio_format": audio_format,
             "is_interleaved": is_interleaved, "audio_pull_rate": audio_pull_rate,
-            "video_pull_rate": video_pull_rate, "fps_code": fps_code, "start_frames": start_frames,
+            "video_pull_rate": video_pull_rate, "pan_depth_db": pan_depth_db,
+            "fps_code": fps_code, "start_frames": start_frames,
             "feet_frames_rate": feet_frames_rate, "session_length": session_length,
             "main_counter_format": main_counter_format, "sub_counter_format": sub_counter_format,
             "edit_mode": edit_mode, "grid_relative": grid_relative, "edit_tool": edit_tool,
@@ -159,6 +162,7 @@ def patch_session_settings(
     pull_code: int | None = None,
     loop_playback: bool | None = None,
     record_mode: str | int | None = None,
+    pan_depth_db: float | None = None,
 ) -> tuple[bytes, dict[str, Any]]:
     """Patch ``0x1028``, ``0x204D``, ``0x2023``, ``0x2058``, and UI settings in place."""
     return run_validated_bytes_patch(
@@ -167,7 +171,8 @@ def patch_session_settings(
             buf, settings,
             sample_rate=sample_rate, bit_depth=bit_depth, audio_format=audio_format,
             is_interleaved=is_interleaved, audio_pull_rate=audio_pull_rate,
-            video_pull_rate=video_pull_rate, fps_code=fps_code, start_frames=start_frames,
+            video_pull_rate=video_pull_rate, pan_depth_db=pan_depth_db,
+            fps_code=fps_code, start_frames=start_frames,
             feet_frames_rate=feet_frames_rate, session_length=session_length,
             main_counter_format=main_counter_format, sub_counter_format=sub_counter_format,
             edit_mode=edit_mode, grid_relative=grid_relative, edit_tool=edit_tool,
@@ -204,6 +209,7 @@ def patch_session_audio_format_1028(
     is_interleaved: bool | None = None,
     audio_pull_rate: str | None = None,
     video_pull_rate: str | None = None,
+    pan_depth_db: float | None = None,
 ) -> bytes:
     """Patch ``0x1028`` session audio format fields in encrypted ``.ptx`` bytes."""
     dec, delta = decrypt_ptx(ptx_raw)
@@ -218,6 +224,7 @@ def patch_session_audio_format_1028(
         is_interleaved=is_interleaved,
         audio_pull_rate=audio_pull_rate,
         video_pull_rate=video_pull_rate,
+        pan_depth_db=pan_depth_db,
     )
     return encrypt_ptx(bytes(buf), delta, k0=k0)
 

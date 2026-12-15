@@ -1088,6 +1088,7 @@ class PtxSessionEditor:
         pull_code: PullSpec | None = None,
         loop_playback: bool | None = None,
         record_mode: str | int | None = None,
+        pan_depth_db: float | None = None,
     ) -> Self:
         """Patch session audio format, timecode, pull, transport, and UI settings."""
         norm_fps = parse_fps_code(fps_code) if fps_code is not None else None
@@ -1117,6 +1118,7 @@ class PtxSessionEditor:
             post_roll_samples=post_roll_samples, timeline_in_sample=timeline_in_sample,
             timeline_out_sample=timeline_out_sample, pull_code=norm_pull,
             loop_playback=loop_playback, record_mode=record_mode,
+            pan_depth_db=pan_depth_db,
         )
         return self
 

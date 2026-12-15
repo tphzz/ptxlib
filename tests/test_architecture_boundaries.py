@@ -266,4 +266,4 @@ def test_all_exports_sorted_and_resolvable() -> None:
             assert hasattr(mod, name), f"Missing export in {mod.__name__}: {name}"
 
     assert ptxlib.PtxBuffer is ptxlib.lowlevel.PtxBuffer
-    assert ptxlib.__version__ == "0.3.0"
+    assert ptxlib.__version__ == "0.3.1"

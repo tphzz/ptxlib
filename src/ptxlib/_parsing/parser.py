@@ -48,6 +48,7 @@ from .._core.models import (
     AUDIO_FORMAT_MAP,
     GROUP_TYPE_MAP,
     IO_KIND_MAP,
+    PAN_DEPTH_CODE_MAP,
     TRACK_FORMAT_MAP,
     TRACK_TYPE_MAP,
     UUID_PREFIX,
@@ -982,8 +983,17 @@ class ParsedPtxSession:
                 self.info.is_interleaved = bool(raw28[-7])
                 if raw28[-6] in (16, 24, 32):
                     self.info.bit_depth = raw28[-6]
+                pan_code = raw28[-8] if (c1028.version == 9 and raw28[-5] in (16, 24, 32)) else raw28[-9]
+                if pan_code in PAN_DEPTH_CODE_MAP:
+                    self.info.pan_depth_code = pan_code
+                    self.info.pan_depth_db = PAN_DEPTH_CODE_MAP[pan_code]
             else:
                 self.info.audio_pull_rate = format_pull_rate(0, pull_01)
+                if c1028.version == 9 and len(raw28) >= 30 and raw28[-5] in (16, 24, 32):
+                    pan_code = raw28[-8]
+                    if pan_code in PAN_DEPTH_CODE_MAP:
+                        self.info.pan_depth_code = pan_code
+                        self.info.pan_depth_db = PAN_DEPTH_CODE_MAP[pan_code]
         c2067 = self.chunk_map.get(0x2067)
         if c2067:
             sid, paths = _parse_ptx_paths_2067(c2067.raw)

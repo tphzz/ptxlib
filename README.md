@@ -21,10 +21,10 @@ Install `ptxlib` once into an isolated environment so the `ptxlib` command is av
 
 ```bash
 # Using uv (recommended)
-uv tool install "ptxlib @ https://github.com/tphzz/ptxlib/archive/refs/tags/v0.3.0.zip"
+uv tool install "ptxlib @ https://github.com/tphzz/ptxlib/archive/refs/tags/v0.3.1.zip"
 
 # Using pipx
-pipx install "ptxlib @ https://github.com/tphzz/ptxlib/archive/refs/tags/v0.3.0.zip"
+pipx install "ptxlib @ https://github.com/tphzz/ptxlib/archive/refs/tags/v0.3.1.zip"
 ```
 
 *(If `uv` notes that its tool bin directory is not on your `PATH`, run `uv tool update-shell` once and reopen your terminal.)*
@@ -32,27 +32,27 @@ pipx install "ptxlib @ https://github.com/tphzz/ptxlib/archive/refs/tags/v0.3.0.
 Or run without installing via `uvx`:
 
 ```bash
-uvx --from "https://github.com/tphzz/ptxlib/archive/refs/tags/v0.3.0.zip" ptxlib --help
+uvx --from "https://github.com/tphzz/ptxlib/archive/refs/tags/v0.3.1.zip" ptxlib --help
 ```
 
 ### Python Library
 
 ```bash
 # Into your active virtual environment (or add --user for a user install)
-pip install "ptxlib @ https://github.com/tphzz/ptxlib/archive/refs/tags/v0.3.0.zip"
+pip install "ptxlib @ https://github.com/tphzz/ptxlib/archive/refs/tags/v0.3.1.zip"
 ```
 
 Or pin it in `pyproject.toml`:
 
 ```toml
 dependencies = [
-    "ptxlib @ https://github.com/tphzz/ptxlib/archive/refs/tags/v0.3.0.zip",
+    "ptxlib @ https://github.com/tphzz/ptxlib/archive/refs/tags/v0.3.1.zip",
 ]
 ```
 
 To track the latest `main` branch instead of a release tag, use `"git+https://github.com/tphzz/ptxlib.git"`.
 
-## Public API Namespaces (`0.3.0`)
+## Public API Namespaces (`0.3.1`)
 
 `ptxlib` exposes four curated public namespaces:
 

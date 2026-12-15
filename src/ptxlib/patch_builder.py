@@ -509,6 +509,7 @@ class PtxPatchBuilder:
         pull_code: int | None = None,
         loop_playback: bool | None = None,
         record_mode: str | int | None = None,
+        pan_depth_db: float | None = None,
     ) -> Self:
         def _step(ptx_buf: PtxBuffer, summary: PatchSummary) -> None:
             res = patch_session_settings_on_buffer(
@@ -524,6 +525,7 @@ class PtxPatchBuilder:
                 post_roll_samples=post_roll_samples, timeline_in_sample=timeline_in_sample,
                 timeline_out_sample=timeline_out_sample, pull_code=pull_code,
                 loop_playback=loop_playback, record_mode=record_mode,
+                pan_depth_db=pan_depth_db,
             )
             summary["session_settings"].update(res)
 

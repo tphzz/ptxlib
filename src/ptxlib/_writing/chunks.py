@@ -38,6 +38,7 @@ from .._core.models import (
     PtxUnsupportedTemplateError,
     PtxValidationError,
     closest_pt_color_index as closest_pt_color_index,
+    resolve_pan_depth_code,
 )
 from .primitives import build_zchunk, encode_lp_str
 
@@ -120,8 +121,10 @@ def _check_1028_tail_support(
     ap_codes: tuple[int, int] | None,
     vp_codes: tuple[int, int] | None,
     is_interleaved: bool | None,
+    pan_depth_code: int | None = None,
+    is_v9_tail: bool = False,
 ) -> bool:
-    has_tail = raw_len >= 31
+    has_tail = raw_len >= (30 if is_v9_tail else 31)
     if bit_depth == 32 and not has_tail:
         raise PtxUnsupportedTemplateError("0x1028 chunk too short to encode 32-bit float audio format")
     if ap_codes is not None and (raw_len < 16 or not has_tail):
@@ -130,6 +133,8 @@ def _check_1028_tail_support(
         raise PtxUnsupportedTemplateError("0x1028 chunk too short to patch video pull rate")
     if is_interleaved is not None and not has_tail:
         raise PtxUnsupportedTemplateError("0x1028 chunk too short to patch interleaved state")
+    if pan_depth_code is not None and not has_tail:
+        raise PtxUnsupportedTemplateError("0x1028 chunk too short to patch pan depth")
     return has_tail
 
 
@@ -143,8 +148,9 @@ def patch_session_audio_format_1028_decrypted(
     is_interleaved: bool | None = None,
     audio_pull_rate: str | None = None,
     video_pull_rate: str | None = None,
+    pan_depth_db: float | None = None,
 ) -> None:
-    """Patch ``0x1028`` session format, bit depth, pull rates, and interleaved state in-place."""
+    """Patch ``0x1028`` session format, bit depth, pull rates, interleaved state, and pan depth in-place."""
     if sample_rate is not None and (isinstance(sample_rate, bool) or sample_rate not in _VALID_AUDIO_RATES):
         raise PtxValidationError(f"Unsupported Pro Tools sample rate: {sample_rate}")
     if bit_depth is not None and (isinstance(bit_depth, bool) or bit_depth not in _VALID_BIT_DEPTHS):
@@ -154,6 +160,7 @@ def patch_session_audio_format_1028_decrypted(
     vp_codes = parse_pull_rate_codes(video_pull_rate) if video_pull_rate is not None else None
     if vp_codes is not None and vp_codes[0] != 0:
         raise PtxValidationError(f"Video pull rate only supports +/-0.1% or None in 0x1028, got {video_pull_rate!r}")
+    pan_code = resolve_pan_depth_code(pan_depth_db) if pan_depth_db is not None else None
 
     chunks = iter_top_chunks(bytes(buf), strict=True)
     c1028 = next((c for c in reversed(chunks) if c.tag == 0x1028), None)
@@ -162,22 +169,28 @@ def patch_session_audio_format_1028_decrypted(
     check_chunk_version_write(0x1028, c1028.version)
 
     base, end = c1028.offset, c1028.offset + len(c1028.raw)
-    has_tail = _check_1028_tail_support(len(c1028.raw), bit_depth, ap_codes, vp_codes, is_interleaved)
+    is_v9_tail = c1028.version == 9 and len(c1028.raw) >= 30 and buf[end - 5] in (16, 24, 32)
+    t_shift = 1 if is_v9_tail else 0
+    has_tail = _check_1028_tail_support(
+        len(c1028.raw), bit_depth, ap_codes, vp_codes, is_interleaved, pan_code, is_v9_tail=is_v9_tail,
+    )
     if fmt_code is not None:
         buf[base + 9] = fmt_code
     if bit_depth is not None:
         buf[base + 10] = 24 if bit_depth == 32 else bit_depth
         if has_tail:
-            buf[end - 8] = 1 if bit_depth == 32 else 0
-            buf[end - 6] = bit_depth
+            buf[end - 8 + t_shift] = 1 if bit_depth == 32 else 0
+            buf[end - 6 + t_shift] = bit_depth
     if sample_rate is not None:
         struct.pack_into("<I", buf, base + 11, sample_rate)
     if ap_codes is not None:
-        buf[base + 15], buf[end - 15] = ap_codes[1], ap_codes[0]
+        buf[base + 15], buf[end - 15 + t_shift] = ap_codes[1], ap_codes[0]
     if vp_codes is not None:
-        buf[end - 14] = vp_codes[1]
+        buf[end - 14 + t_shift] = vp_codes[1]
     if is_interleaved is not None:
-        buf[end - 7] = 1 if is_interleaved else 0
+        buf[end - 7 + t_shift] = 1 if is_interleaved else 0
+    if pan_code is not None:
+        buf[end - 9 + t_shift] = pan_code
 
 
 def _validate_session_length(session_length: str, effective_fps_code: int | None) -> bytes:

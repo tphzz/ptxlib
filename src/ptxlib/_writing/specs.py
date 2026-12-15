@@ -234,6 +234,7 @@ class OfflinePtxWriteRequest:
     edit_scroll_y: int | None = None
     template_path: Path | None = None
     track_order: tuple[str, ...] = ()
+    pan_depth_db: float | None = None
 
     def __post_init__(self) -> None:
         if self.ptxt_path is not None and self.template_path is not None and self.ptxt_path != self.template_path:
@@ -276,6 +277,7 @@ class OfflinePtxWriteRequest:
             post_roll_samples=_pick("post_roll_samples"),
             timeline_in_sample=_pick("timeline_in_sample"),
             timeline_out_sample=_pick("timeline_out_sample"),
+            pan_depth_db=_pick("pan_depth_db"),
         )
 
 
